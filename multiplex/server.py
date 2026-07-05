@@ -9,6 +9,8 @@ handled by the bridge layer.
 Endpoints (each a different wire format, all funneled to the same Hub):
   * POST /v1/chat/completions   — classic Chat Completions (+ SSE)
   * POST /v1/responses          — OpenAI Responses API (what Codex uses; +SSE)
+  * POST /v1/messages           — minimal Anthropic Messages API (+SSE)
+  * POST /v1/messages/count_tokens — Anthropic token-count stub
   * GET  /v1/models
 
 Sync stdlib http.server pairs with the Hub's blocking text queues directly.
@@ -132,12 +134,96 @@ def _messages_from_responses(body):
     return msgs
 
 
+def _messages_from_anthropic(body):
+    """Translate a minimal Anthropic Messages request into internal messages."""
+    msgs = []
+    if body.get("system"):
+        msgs.append({"role": "system", "content": _content_text(body["system"])})
+    for msg in body.get("messages", []):
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role", "user")
+        content = msg.get("content")
+        if isinstance(content, list):
+            text_parts = []
+            tool_calls = []
+            for part in content:
+                if not isinstance(part, dict):
+                    text_parts.append(str(part))
+                    continue
+                typ = part.get("type")
+                if typ == "text":
+                    text_parts.append(str(part.get("text") or ""))
+                elif typ == "tool_result":
+                    msgs.append({
+                        "role": "tool",
+                        "tool_call_id": str(part.get("tool_use_id") or ""),
+                        "content": _content_text(part.get("content")),
+                    })
+                elif typ == "tool_use":
+                    tool_calls.append({
+                        "id": str(part.get("id") or _hex("call_")),
+                        "type": "function",
+                        "function": {
+                            "name": str(part.get("name") or ""),
+                            "arguments": _arguments_text(part.get("input", {})),
+                        },
+                    })
+            if text_parts or tool_calls:
+                item = {"role": role, "content": "".join(text_parts)}
+                if tool_calls:
+                    item["tool_calls"] = tool_calls
+                msgs.append(item)
+        else:
+            msgs.append({"role": role, "content": _content_text(content)})
+    return msgs
+
+
+def _anthropic_tools(tools):
+    if not tools:
+        return None
+    out = []
+    for tool in tools:
+        if not isinstance(tool, dict):
+            continue
+        if tool.get("type") == "function":
+            out.append(tool)
+            continue
+        name = tool.get("name")
+        if not name:
+            continue
+        out.append({
+            "type": "function",
+            "function": {
+                "name": str(name),
+                "description": tool.get("description") or "",
+                "parameters": tool.get("input_schema") or {},
+            },
+        })
+    return out or None
+
+
 def _assistant_messages(text, tool_calls=None):
     if tool_calls:
         return [{"role": "assistant", "content": text or "", "tool_calls": tool_calls}]
     if text:
         return [{"role": "assistant", "content": text}]
     return []
+
+
+def _anthropic_tool_use(c):
+    fn = c.get("function") or {}
+    raw = fn.get("arguments") or "{}"
+    try:
+        args = json.loads(raw) if isinstance(raw, str) else raw
+    except Exception:
+        args = raw
+    return {
+        "type": "tool_use",
+        "id": str(c.get("id") or _hex("toolu_")),
+        "name": fn.get("name") or "",
+        "input": args if args is not None else {},
+    }
 
 
 # --- SSE encoders -------------------------------------------------------------
@@ -270,6 +356,72 @@ def _responses_stream(backend, messages, max_tokens, tools=None, on_complete=Non
         on_complete(rid, _assistant_messages(full, calls))
 
 
+def _anthropic_stream(backend, messages, max_tokens, tools=None, *,
+                      enable_thinking=None):
+    mid = _hex("msg_")
+    full, calls = "", []
+    content_index = 0
+    text_started = False
+
+    yield _sse({
+        "type": "message_start",
+        "message": {
+            "id": mid,
+            "type": "message",
+            "role": "assistant",
+            "model": backend.model_id,
+            "content": [],
+            "stop_reason": None,
+            "stop_sequence": None,
+            "usage": {"input_tokens": 0, "output_tokens": 0},
+        },
+    }, "message_start")
+
+    for visible, _reasoning, tool_calls in _stream_visible(
+        backend, messages, max_tokens, tools, enable_thinking=enable_thinking
+    ):
+        if visible:
+            if not text_started:
+                yield _sse({
+                    "type": "content_block_start",
+                    "index": content_index,
+                    "content_block": {"type": "text", "text": ""},
+                }, "content_block_start")
+                text_started = True
+            full += visible
+            yield _sse({
+                "type": "content_block_delta",
+                "index": content_index,
+                "delta": {"type": "text_delta", "text": visible},
+            }, "content_block_delta")
+        if tool_calls:
+            calls = tool_calls
+
+    if text_started:
+        yield _sse({"type": "content_block_stop", "index": content_index},
+                   "content_block_stop")
+        content_index += 1
+
+    for c in calls:
+        block = _anthropic_tool_use(c)
+        yield _sse({
+            "type": "content_block_start",
+            "index": content_index,
+            "content_block": block,
+        }, "content_block_start")
+        yield _sse({"type": "content_block_stop", "index": content_index},
+                   "content_block_stop")
+        content_index += 1
+
+    stop_reason = "tool_use" if calls else "end_turn"
+    yield _sse({
+        "type": "message_delta",
+        "delta": {"stop_reason": stop_reason, "stop_sequence": None},
+        "usage": {"output_tokens": 0},
+    }, "message_delta")
+    yield _sse({"type": "message_stop"}, "message_stop")
+
+
 # --- non-stream bodies --------------------------------------------------------
 def _chat_body(backend, text, tool_calls=None, reasoning_content=None):
     message = {"role": "assistant", "content": text or None}
@@ -303,6 +455,23 @@ def _responses_body(backend, text, tool_calls=None):
     return {
         "id": _hex("resp_"), "object": "response", "created_at": int(time.time()),
         "status": "completed", "model": backend.model_id, "output": output,
+    }
+
+
+def _anthropic_body(backend, text, tool_calls=None):
+    content = []
+    if text:
+        content.append({"type": "text", "text": text})
+    content.extend(_anthropic_tool_use(c) for c in tool_calls or [])
+    return {
+        "id": _hex("msg_"),
+        "type": "message",
+        "role": "assistant",
+        "model": backend.model_id,
+        "content": content,
+        "stop_reason": "tool_use" if tool_calls else "end_turn",
+        "stop_sequence": None,
+        "usage": {"input_tokens": 0, "output_tokens": 0},
     }
 
 
@@ -399,6 +568,22 @@ def make_handler(backend: Hub):
                     resp = _responses_body(backend, clean, calls)
                     remember_response(resp["id"], msgs + _assistant_messages(clean, calls))
                     self._json(200, resp)
+            elif path == "/v1/messages":
+                msgs = _messages_from_anthropic(body)
+                anthropic_tools = _anthropic_tools(tools)
+                if stream:
+                    self._sse_stream(_anthropic_stream(
+                        backend, msgs, max_tokens, anthropic_tools,
+                        enable_thinking=enable_thinking,
+                    ))
+                else:
+                    clean, _reasoning, calls = _collect_parts(
+                        backend, msgs, max_tokens, anthropic_tools,
+                        enable_thinking=enable_thinking,
+                    )
+                    self._json(200, _anthropic_body(backend, clean, calls))
+            elif path == "/v1/messages/count_tokens":
+                self._json(200, {"input_tokens": 0})
             else:
                 self._json(404, {"error": "not found"})
 
@@ -418,7 +603,7 @@ def serve(model_path: str, mtp_path: str | None, host="127.0.0.1", port=8000,
                   prefix_cache_dir=prefix_cache_dir)
     httpd = ThreadingHTTPServer((host, port), make_handler(backend))
     print(f"[serving {backend.model_id} on http://{host}:{port}  "
-          f"(/v1/chat/completions, /v1/responses, /v1/models)]")
+          f"(/v1/chat/completions, /v1/responses, /v1/messages, /v1/models)]")
     httpd.serve_forever()
 
 

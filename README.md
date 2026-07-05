@@ -15,6 +15,7 @@ See `docs/ARCHITECTURE.md` for the layer and dependency boundaries.
 ## Features
 
 - OpenAI-compatible `GET /v1/models`, `POST /v1/chat/completions`, and `POST /v1/responses`.
+- Minimal Anthropic-compatible `POST /v1/messages` adapter.
 - Streaming and non-streaming responses.
 - Tool-call parsing for OpenAI-style clients.
 - Dynamic batching: new requests can prefill and join a live decode batch.
@@ -90,6 +91,11 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 Responses API requests are also supported at `/v1/responses`; previous response
 items are retained in memory so clients can continue a conversation with
 `previous_response_id`.
+
+Anthropic Messages requests are lightly supported at `/v1/messages` for local
+clients that expect Claude-style text streaming. The adapter maps Anthropic
+messages/tools onto the same internal Hub path; it is not a full Anthropic API
+implementation.
 
 ## Chat CLI
 
