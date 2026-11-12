@@ -160,6 +160,36 @@ class DynamicDepthTests(unittest.TestCase):
 
         self.assertEqual(Scheduler._acceptance_rates(req), [0.8, 0.8, 0.5])
 
+    def test_binary_cap_allows_only_zero_and_cap(self):
+        controller = DynamicDepthController(
+            None, min_depth=0, window=4, min_samples=4,
+            down_threshold=0.3, up_threshold=0.8, retry_cooldown=4,
+            initial_depth=8,
+        )
+        controller.limit_to(4)
+        self.assertEqual(controller.current, 4)
+
+        # Full hits at the cap do not climb past it.
+        decision = feed(controller, [4, 4, 4, 4])
+        self.assertEqual(decision.current, 4)
+        self.assertIsNone(decision.reason)
+
+        # Low acceptance drops straight to D0, not D3; the retry from D0
+        # after the cooldown jumps straight back to the cap.
+        moves = [(d.previous, d.current) for d in map(controller.observe, [0] * 9)
+                 if d.reason]
+        self.assertEqual(moves, [(4, 0), (0, 4)])
+
+        # Lifting the limit restores single steps.
+        controller.limit_to(None)
+        decision = feed(controller, [4, 4, 4, 4])
+        self.assertEqual((decision.previous, decision.current), (4, 5))
+
+    def test_binary_cap_keeps_d0(self):
+        controller = DynamicDepthController(None, min_depth=0, initial_depth=0)
+        controller.limit_to(4)
+        self.assertEqual(controller.current, 0)
+
     def test_rejects_invalid_threshold_order(self):
         with self.assertRaisesRegex(ValueError, "down_threshold"):
             DynamicDepthController(3, down_threshold=0.9, up_threshold=0.8)

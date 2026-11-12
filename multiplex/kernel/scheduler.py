@@ -128,6 +128,8 @@ class DynamicDepthController:
         self.current = initial_depth
         self._full_hits: deque[int] = deque(maxlen=window)
         self._cooldown = 0
+        # When set, the only depths are 0 and this cap (see limit_to()).
+        self.binary_cap: int | None = None
 
     @property
     def full_acceptance(self) -> float:
@@ -150,6 +152,19 @@ class DynamicDepthController:
             self.current = self.initial_depth
             self._cooldown = 0
 
+    def limit_to(self, cap: int | None) -> None:
+        """Allow only depths 0 and ``cap``; ``None`` lifts the limit.
+
+        A nonzero depth snaps to ``cap`` and evidence is dropped, since it was
+        gathered at a different depth.
+        """
+        if cap == self.binary_cap:
+            return
+        self.binary_cap = cap
+        if cap is not None and self.current not in (0, cap):
+            self.current = cap
+            self._full_hits.clear()
+
     def observe(self, accepted: int) -> DepthDecision:
         previous = self.current
         self._full_hits.append(int(accepted >= previous))
@@ -160,16 +175,18 @@ class DynamicDepthController:
         samples = self.samples
         reason = None
         if samples >= self.min_samples:
+            cap = self.binary_cap
             if previous > self.min_depth and rate < self.down_threshold:
-                self.current = previous - 1
+                self.current = self.min_depth if cap is not None else previous - 1
                 self._cooldown = self.retry_cooldown
                 reason = "low_acceptance"
             elif (
                 (self.max_depth is None or previous < self.max_depth)
+                and (cap is None or previous < cap)
                 and self._cooldown == 0
                 and rate >= self.up_threshold
             ):
-                self.current = previous + 1
+                self.current = cap if cap is not None else previous + 1
                 reason = "high_acceptance"
 
         decision = DepthDecision(
@@ -520,6 +537,25 @@ class Scheduler:
     # cache keeps growing inside a single long answer (upstream saw 8.6 GB and
     # decode falling 86 -> 25 tok/s over 34k tokens). Pure memory housekeeping:
     # no effect on computed tokens.
+    # Long-context verify width. The 27B model has 24 query / 4 KV heads, so
+    # MLX's split-K vector attention kernel only takes verify widths <= 5
+    # (width x GQA 6 <= 32). Wider verifies fall back to kernels that sweep
+    # the whole KV serially, which at ~50k context made a D8 / copy-24 round
+    # take over a second (5 tok/s). Past this live context, dynamic depth may
+    # only pick D0 or D4 and copy blocks are cut to 4 tokens.
+    LONG_CONTEXT_TOKENS = 8192
+    LONG_CONTEXT_DEPTH = 4
+
+    def _long_context(self, state) -> bool:
+        return bool(state.lengths) and max(state.lengths) >= self.LONG_CONTEXT_TOKENS
+
+    def _apply_long_context_limit(self, state) -> None:
+        ctl = self.depth_controller
+        if ctl is None or not self.dynamic_depth or self.adaptive_verify:
+            return
+        ctl.limit_to(self.LONG_CONTEXT_DEPTH if self._long_context(state) else None)
+        self.k = ctl.current
+
     CLEAR_CACHE_CONTEXT_THRESHOLD = 16384
     CLEAR_CACHE_EVERY = 1024
 
@@ -553,7 +589,10 @@ class Scheduler:
         for req in rows:
             if req.context_copy is None:
                 req.context_copy = ContextCopy(req.prompt)
-            block = req.context_copy.propose(req.out, req.max_tokens - len(req.out))
+            budget = req.max_tokens - len(req.out)
+            if self._long_context(self.state):
+                budget = min(budget, self.LONG_CONTEXT_DEPTH)
+            block = req.context_copy.propose(req.out, budget)
             if not block:
                 return None
             blocks.append(block)
@@ -616,6 +655,8 @@ class Scheduler:
         eng, dr, k = self.eng, self.dr, self.k
         state, h, primary, rows = self.state, self.h, self.primary, self.rows
         self._maybe_clear_allocator_cache(state)
+        self._apply_long_context_limit(state)
+        k = self.k
         B = len(rows)
         t0 = time.perf_counter()
         if self.context_copy:
