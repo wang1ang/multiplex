@@ -48,7 +48,10 @@ export default async function (pi: ExtensionAPI) {
         input: ["text"],
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
         contextWindow: CONTEXT_WINDOW,
-        maxTokens: 8192,
+        // Covers thinking plus the visible answer. pi also gives compaction
+        // summaries this cap, and with thinking on 8192 ran out mid-summary
+        // on long sessions. 16384 matches pi's default reserveTokens.
+        maxTokens: 16384,
         compat: {
           // multiplex maps "developer" to "system" itself, but says so here so
           // pi does not depend on that normalization.
