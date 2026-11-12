@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import os
 import json
+import queue
 import time
 import threading
 import uuid
@@ -320,6 +321,57 @@ def _responses_stream(backend, messages, max_tokens, tools=None, on_complete=Non
         on_complete(rid, _assistant_messages(full, calls))
 
 
+# --- SSE keepalive ----------------------------------------------------------
+# A long prefill sends nothing for minutes (41k tokens at ~120 tok/s is ~6
+# min), and clients drop a body that stays silent past their timeout (pi's
+# undici: 300 s), then retry the whole request. A comment line every
+# SSE_KEEPALIVE_SECONDS keeps the connection alive; SSE parsers ignore it.
+SSE_KEEPALIVE_SECONDS = 15.0
+SSE_KEEPALIVE = ": keepalive\n\n"
+_PUMP_END = object()
+
+
+def _write_sse(gen, write, keepalive=SSE_KEEPALIVE_SECONDS):
+    """Write ``gen``'s events through ``write``, plus a keepalive comment
+    whenever ``gen`` is silent for ``keepalive`` seconds.
+
+    ``gen`` runs on a pump thread so a blocked ``next()`` cannot hold up the
+    keepalive. If ``write`` fails (client gone), the pump closes ``gen`` when
+    its next event arrives, which cancels the request as before.
+    """
+    events: queue.Queue = queue.Queue()
+    stop = threading.Event()
+
+    def pump():
+        error = None
+        try:
+            for ev in gen:
+                if stop.is_set():
+                    break
+                events.put(ev)
+            close = getattr(gen, "close", None)
+            if close is not None:
+                close()
+        except BaseException as e:  # re-raised on the writer thread
+            error = e
+        events.put((_PUMP_END, error))
+
+    threading.Thread(target=pump, daemon=True, name="sse-pump").start()
+    try:
+        while True:
+            try:
+                ev = events.get(timeout=keepalive)
+            except queue.Empty:
+                ev = SSE_KEEPALIVE
+            if isinstance(ev, tuple) and ev[0] is _PUMP_END:
+                if ev[1] is not None:
+                    raise ev[1]
+                return
+            write(ev)
+    finally:
+        stop.set()
+
+
 # --- non-stream bodies --------------------------------------------------------
 # A Responses generation cut off by max_output_tokens.
 _RESPONSE_TRUNCATED = {"status": "incomplete",
@@ -394,9 +446,12 @@ def make_handler(backend: Hub):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
-            for ev in gen:
+
+            def write(ev):
                 self.wfile.write(ev.encode())
                 self.wfile.flush()
+
+            _write_sse(gen, write)
 
         def do_GET(self):
             if self.path.rstrip("/") == "/v1/models":
