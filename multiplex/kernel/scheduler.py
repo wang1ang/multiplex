@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from collections import deque
 from pathlib import Path
+import functools
 import os
 import random
 import sys
@@ -128,8 +129,8 @@ class DynamicDepthController:
         self.current = initial_depth
         self._full_hits: deque[int] = deque(maxlen=window)
         self._cooldown = 0
-        # When set, the only depths are 0 and this cap (see limit_to()).
-        self.binary_cap: int | None = None
+        # Ceiling on the depth while set (see limit_to()).
+        self.cap: int | None = None
 
     @property
     def full_acceptance(self) -> float:
@@ -153,15 +154,15 @@ class DynamicDepthController:
             self._cooldown = 0
 
     def limit_to(self, cap: int | None) -> None:
-        """Allow only depths 0 and ``cap``; ``None`` lifts the limit.
+        """Keep the depth at or below ``cap``; ``None`` lifts the limit.
 
-        A nonzero depth snaps to ``cap`` and evidence is dropped, since it was
-        gathered at a different depth.
+        A deeper current depth drops to ``cap`` and its evidence is discarded,
+        since it was gathered at a different depth.
         """
-        if cap == self.binary_cap:
+        if cap == self.cap:
             return
-        self.binary_cap = cap
-        if cap is not None and self.current not in (0, cap):
+        self.cap = cap
+        if cap is not None and self.current > cap:
             self.current = cap
             self._full_hits.clear()
 
@@ -175,9 +176,9 @@ class DynamicDepthController:
         samples = self.samples
         reason = None
         if samples >= self.min_samples:
-            cap = self.binary_cap
+            cap = self.cap
             if previous > self.min_depth and rate < self.down_threshold:
-                self.current = self.min_depth if cap is not None else previous - 1
+                self.current = previous - 1
                 self._cooldown = self.retry_cooldown
                 reason = "low_acceptance"
             elif (
@@ -186,7 +187,7 @@ class DynamicDepthController:
                 and self._cooldown == 0
                 and rate >= self.up_threshold
             ):
-                self.current = cap if cap is not None else previous + 1
+                self.current = previous + 1
                 reason = "high_acceptance"
 
         decision = DepthDecision(
@@ -537,23 +538,35 @@ class Scheduler:
     # cache keeps growing inside a single long answer (upstream saw 8.6 GB and
     # decode falling 86 -> 25 tok/s over 34k tokens). Pure memory housekeeping:
     # no effect on computed tokens.
-    # Long-context verify width. The 27B model has 24 query / 4 KV heads, so
-    # MLX's split-K vector attention kernel only takes verify widths <= 5
-    # (width x GQA 6 <= 32). Wider verifies fall back to kernels that sweep
-    # the whole KV serially, which at ~50k context made a D8 / copy-24 round
-    # take over a second (5 tok/s). Past this live context, dynamic depth may
-    # only pick D0 or D4 and copy blocks are cut to 4 tokens.
+    # Long-context verify width. MLX's split-K vector attention kernel only
+    # takes query lengths <= 8 with length x GQA <= 32; wider verifies fall
+    # back to kernels that sweep the whole KV serially, which at ~50k context
+    # made a D8 / copy-24 round take over a second (5 tok/s). Past this live
+    # context the depth is capped so a verify (primary + drafts) fits that
+    # kernel: D4 for GQA 6 (Qwen3.6-27B), D3 for GQA 8 (Qwen4-35B-A3B). Copy
+    # blocks get the same cap.
     LONG_CONTEXT_TOKENS = 8192
-    LONG_CONTEXT_DEPTH = 4
+    VECTOR_SDPA_MAX_QUERY = 8
+    VECTOR_SDPA_MAX_ROWS = 32
 
     def _long_context(self, state) -> bool:
         return bool(state.lengths) and max(state.lengths) >= self.LONG_CONTEXT_TOKENS
+
+    @functools.cached_property
+    def long_context_depth(self) -> int:
+        args = self.eng.text_args
+        kv_heads = [n for n in (args.num_key_value_heads,
+                                getattr(args, "num_global_key_value_heads", None))
+                    if n]
+        gqa = args.num_attention_heads // min(kv_heads)
+        width = min(self.VECTOR_SDPA_MAX_QUERY, self.VECTOR_SDPA_MAX_ROWS // gqa)
+        return max(width - 1, 0)
 
     def _apply_long_context_limit(self, state) -> None:
         ctl = self.depth_controller
         if ctl is None or not self.dynamic_depth or self.adaptive_verify:
             return
-        ctl.limit_to(self.LONG_CONTEXT_DEPTH if self._long_context(state) else None)
+        ctl.limit_to(self.long_context_depth if self._long_context(state) else None)
         self.k = ctl.current
 
     CLEAR_CACHE_CONTEXT_THRESHOLD = 16384
@@ -591,7 +604,7 @@ class Scheduler:
                 req.context_copy = ContextCopy(req.prompt)
             budget = req.max_tokens - len(req.out)
             if self._long_context(self.state):
-                budget = min(budget, self.LONG_CONTEXT_DEPTH)
+                budget = min(budget, self.long_context_depth)
             block = req.context_copy.propose(req.out, budget)
             if not block:
                 return None

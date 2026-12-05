@@ -160,35 +160,58 @@ class DynamicDepthTests(unittest.TestCase):
 
         self.assertEqual(Scheduler._acceptance_rates(req), [0.8, 0.8, 0.5])
 
-    def test_binary_cap_allows_only_zero_and_cap(self):
+    def test_cap_is_a_ceiling_with_single_steps_below_it(self):
         controller = DynamicDepthController(
             None, min_depth=0, window=4, min_samples=4,
             down_threshold=0.3, up_threshold=0.8, retry_cooldown=4,
             initial_depth=8,
         )
-        controller.limit_to(4)
-        self.assertEqual(controller.current, 4)
+        controller.limit_to(3)
+        self.assertEqual(controller.current, 3)
 
         # Full hits at the cap do not climb past it.
-        decision = feed(controller, [4, 4, 4, 4])
-        self.assertEqual(decision.current, 4)
+        decision = feed(controller, [3, 3, 3, 3])
+        self.assertEqual(decision.current, 3)
         self.assertIsNone(decision.reason)
 
-        # Low acceptance drops straight to D0, not D3; the retry from D0
-        # after the cooldown jumps straight back to the cap.
-        moves = [(d.previous, d.current) for d in map(controller.observe, [0] * 9)
+        # Low acceptance steps down one depth at a time (D2/D1 stay usable).
+        moves = [(d.previous, d.current) for d in map(controller.observe, [0] * 8)
                  if d.reason]
-        self.assertEqual(moves, [(4, 0), (0, 4)])
+        self.assertEqual(moves, [(3, 2), (2, 1)])
 
-        # Lifting the limit restores single steps.
+        # Back up one step at a time, stopping at the cap.
+        moves = [(d.previous, d.current) for d in map(controller.observe, [3] * 16)
+                 if d.reason]
+        self.assertEqual(moves, [(1, 2), (2, 3)])
+        self.assertEqual(controller.current, 3)
+
+        # Lifting the limit restores climbing past it.
         controller.limit_to(None)
-        decision = feed(controller, [4, 4, 4, 4])
-        self.assertEqual((decision.previous, decision.current), (4, 5))
+        decision = controller.observe(3)
+        self.assertEqual((decision.previous, decision.current), (3, 4))
 
-    def test_binary_cap_keeps_d0(self):
-        controller = DynamicDepthController(None, min_depth=0, initial_depth=0)
-        controller.limit_to(4)
-        self.assertEqual(controller.current, 0)
+    def test_cap_keeps_shallower_depths(self):
+        controller = DynamicDepthController(None, min_depth=0, initial_depth=2)
+        controller.limit_to(3)
+        self.assertEqual(controller.current, 2)
+
+    def test_long_context_depth_follows_gqa(self):
+        class Args:
+            def __init__(self, heads, kv, global_kv=None):
+                self.num_attention_heads = heads
+                self.num_key_value_heads = kv
+                self.num_global_key_value_heads = global_kv
+
+        def depth(args):
+            sched = Scheduler.__new__(Scheduler)
+            sched.eng = type("Eng", (), {"text_args": args})()
+            return sched.long_context_depth
+
+        self.assertEqual(depth(Args(24, 4)), 4)      # Qwen3.6-27B: GQA 6 -> width 5
+        self.assertEqual(depth(Args(16, 2)), 3)      # Qwen4-35B-A3B: GQA 8 -> width 4
+        self.assertEqual(depth(Args(32, 16)), 7)     # GQA 2: query length caps at 8
+        self.assertEqual(depth(Args(16, 8, 2)), 3)   # the narrower KV group decides
+        self.assertEqual(depth(Args(64, 1)), 0)      # GQA 64: no width fits
 
     def test_rejects_invalid_threshold_order(self):
         with self.assertRaisesRegex(ValueError, "down_threshold"):
