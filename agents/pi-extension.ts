@@ -11,11 +11,12 @@ const PORTS = (process.env.MULTIPLEX_PORTS ?? "8000")
   .map((entry) => entry.trim())
   .filter(Boolean);
 
-// /v1/models reports only OpenAI's required fields, so everything else is a
-// default here rather than something read off the wire.
-type ServedModel = { id: string };
+// /v1/models carries OpenAI's required fields plus context_length (the
+// server's --context-length); everything else is a default here.
+type ServedModel = { id: string; context_length?: number };
 
-const CONTEXT_WINDOW = 65536;
+// Only for a server too old to report context_length.
+const FALLBACK_CONTEXT_WINDOW = 65536;
 
 async function fetchServed(port: string) {
   const baseUrl = `http://127.0.0.1:${port}/v1`;
@@ -47,7 +48,7 @@ export default async function (pi: ExtensionAPI) {
         reasoning: true,
         input: ["text"],
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-        contextWindow: CONTEXT_WINDOW,
+        contextWindow: served.context_length ?? FALLBACK_CONTEXT_WINDOW,
         // Covers thinking plus the visible answer. pi also gives compaction
         // summaries this cap, and with thinking on 8192 ran out mid-summary
         // on long sessions. 16384 matches pi's default reserveTokens.
@@ -61,10 +62,43 @@ export default async function (pi: ExtensionAPI) {
           supportsReasoningEffort: true,
           thinkingFormat: "qwen",
           maxTokensField: "max_tokens",
-          // No usage accounting in the SSE stream yet.
-          supportsUsageInStreaming: false,
+          // multiplex sends a usage chunk for stream_options.include_usage.
+          supportsUsageInStreaming: true,
         },
       };
     }),
+  });
+
+  // Footer speed, measured here: output tokens (the server's usage) over the
+  // time from the first streamed delta to the end, so prompt reading shows up
+  // separately as ttft. An agent turn starts the next request right after a
+  // reply ends, so the last reply's stats stay on the line in every phase.
+  let start = 0;
+  let first = 0;
+  let last = "";
+  const show = (ctx: any, phase: string) =>
+    ctx.ui.setStatus("multiplex", `multiplex ▸ ${phase}${last ? ` · last ${last}` : ""}`);
+  pi.on("message_start", async (event: any, ctx: any) => {
+    if (event.message?.role !== "assistant" || !ctx.hasUI) return;
+    if (ctx.model?.provider !== "multiplex") return;
+    start = Date.now();
+    first = 0;
+    show(ctx, "reading prompt…");
+  });
+  pi.on("message_update", async (_event: any, ctx: any) => {
+    if (!start || first || !ctx.hasUI) return;
+    first = Date.now();
+    show(ctx, `generating (ttft ${((first - start) / 1000).toFixed(1)}s)`);
+  });
+  pi.on("message_end", async (event: any, ctx: any) => {
+    if (!start || event.message?.role !== "assistant" || !ctx.hasUI) return;
+    const end = Date.now();
+    const out = event.message.usage?.output ?? 0;
+    const ttft = ((first || end) - start) / 1000;
+    const decode = first ? (end - first) / 1000 : 0;
+    const speed = out && decode > 0 ? `${(out / decode).toFixed(1)} tok/s` : "? tok/s";
+    last = `${speed} · ttft ${ttft.toFixed(1)}s · out ${out}`;
+    show(ctx, "idle");
+    start = 0;
   });
 }

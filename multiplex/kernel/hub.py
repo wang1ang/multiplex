@@ -33,6 +33,12 @@ from .scheduler import (
 )
 
 
+# Tags L4 parses (thinking split, tool calls); kept even when a tokenizer
+# lists them as special tokens.
+_STRUCTURAL_TAGS = frozenset({
+    "<think>", "</think>", "<tool_call>", "</tool_call>",
+    "<tool_response>", "</tool_response>",
+})
 _DONE = object()   # sentinel pushed to a request's queue when it finishes
 
 
@@ -149,13 +155,16 @@ class Hub:
     # --- API side (any HTTP thread) -----------------------------------------
     def stream_message_parts(self, messages, max_tokens, tools=None,
                              add_generation_prompt=True, enable_thinking=None,
-                             temperature=None, top_p=None, top_k=None):
+                             temperature=None, top_p=None, top_k=None,
+                             usage=None):
         """Yield L4-normalized assistant deltas as ``(field, text)``.
 
         L3 only streams backend-native decoded text. L4 is the first layer that
         knows both the rendered prompt and the client-facing protocol shape, so
         it owns the Qwen-style ``<think>`` split before L5 formats SSE/JSON.
-        The last item is ``("finish_reason", "stop" | "length")``.
+        The last item is ``("finish_reason", "stop" | "length")``. A ``usage``
+        dict, if given, gets ``prompt_tokens``/``completion_tokens`` once the
+        request completes.
 
         Sampling values the client sent win; the thinking-mode defaults only
         fill the ones it left out.
@@ -196,6 +205,9 @@ class Hub:
             yield "reasoning_content", reasoning_delta
         if content_delta:
             yield "content", content_delta
+        if usage is not None and "completion_tokens" in outcome:
+            usage["prompt_tokens"] = len(prompt_ids)
+            usage["completion_tokens"] = outcome["completion_tokens"]
         yield "finish_reason", outcome.get("finish_reason") or "stop"
 
     def _prompt_ids(self, messages, tools=None, *, add_generation_prompt=True,
@@ -268,6 +280,7 @@ class Hub:
                         # The engine thread is done with ``r``: _DONE is
                         # queued after its last write.
                         outcome["finish_reason"] = r.finish_reason
+                        outcome["completion_tokens"] = len(r.out)
                     return
                 yield item
         finally:
@@ -385,6 +398,18 @@ class Hub:
                 self._requests.finish(rid, notify=True)
 
     def _decode(self, token_ids, *, skip_special_tokens=True):
-        return self.tokenizer.decode(
-            token_ids, skip_special_tokens=skip_special_tokens
-        )
+        if skip_special_tokens:
+            # Some tokenizers (Qwen4) mark the structural tags as special;
+            # L4 must still see them to split thinking and parse tool calls.
+            drop = self._droppable_special_ids()
+            token_ids = [t for t in token_ids if t not in drop]
+        return self.tokenizer.decode(token_ids, skip_special_tokens=False)
+
+    def _droppable_special_ids(self):
+        drop = getattr(self, "_drop_special_ids", None)
+        if drop is None:
+            drop = {i for tok, i in zip(self.tokenizer.all_special_tokens,
+                                        self.tokenizer.all_special_ids)
+                    if tok not in _STRUCTURAL_TAGS}
+            self._drop_special_ids = drop
+        return drop

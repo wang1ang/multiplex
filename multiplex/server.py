@@ -186,7 +186,7 @@ def _sse(data, event=None):
 
 
 def _stream_visible(backend, messages, max_tokens, tools, *, enable_thinking=None,
-                    sampling=None):
+                    sampling=None, usage=None):
     """Yield (visible_text, reasoning_text, tool_calls, finish_reason); the
     finish reason arrives once, on the last item."""
     filt = ToolCallStreamFilter() if tools else None
@@ -194,7 +194,7 @@ def _stream_visible(backend, messages, max_tokens, tools, *, enable_thinking=Non
     finish = "stop"
     for field, text in backend.stream_message_parts(
         messages, max_tokens, tools, enable_thinking=enable_thinking,
-        **(sampling or {}),
+        **(sampling or {}), usage=usage,
     ):
         if field == "finish_reason":
             finish = text
@@ -217,12 +217,12 @@ def _stream_visible(backend, messages, max_tokens, tools, *, enable_thinking=Non
 
 
 def _collect_parts(backend, messages, max_tokens, tools, *, enable_thinking=None,
-                   sampling=None):
+                   sampling=None, usage=None):
     content_parts = []
     reasoning_parts = []
     for visible, reasoning, tool_calls, reason in _stream_visible(
         backend, messages, max_tokens, tools, enable_thinking=enable_thinking,
-        sampling=sampling,
+        sampling=sampling, usage=usage,
     ):
         if visible:
             content_parts.append(visible)
@@ -234,7 +234,7 @@ def _collect_parts(backend, messages, max_tokens, tools, *, enable_thinking=None
 
 
 def _chat_stream(backend, messages, max_tokens, tools=None, *, enable_thinking=None,
-                 sampling=None):
+                 sampling=None, include_usage=False):
     rid, created = _hex("chatcmpl-"), int(time.time())
 
     def chunk(delta, finish=None):
@@ -245,9 +245,10 @@ def _chat_stream(backend, messages, max_tokens, tools=None, *, enable_thinking=N
         })
 
     yield chunk({"role": "assistant"})
+    usage = {} if include_usage else None
     for visible, reasoning, tool_calls, reason in _stream_visible(
         backend, messages, max_tokens, tools, enable_thinking=enable_thinking,
-        sampling=sampling,
+        sampling=sampling, usage=usage,
     ):
         if reasoning:
             yield chunk({"reasoning_content": reasoning})
@@ -261,6 +262,13 @@ def _chat_stream(backend, messages, max_tokens, tools=None, *, enable_thinking=N
         yield chunk({}, finish="tool_calls")
     else:
         yield chunk({}, finish=reason)
+    if usage:
+        # stream_options.include_usage: a final chunk with empty choices.
+        yield _sse({
+            "id": rid, "object": "chat.completion.chunk", "created": created,
+            "model": backend.model_id, "choices": [],
+            "usage": _usage_body(usage),
+        })
     yield "data: [DONE]\n\n"
 
 
@@ -378,20 +386,28 @@ _RESPONSE_TRUNCATED = {"status": "incomplete",
                        "incomplete_details": {"reason": "max_output_tokens"}}
 
 
+def _usage_body(usage):
+    p, c = usage["prompt_tokens"], usage["completion_tokens"]
+    return {"prompt_tokens": p, "completion_tokens": c, "total_tokens": p + c}
+
+
 def _chat_body(backend, text, tool_calls=None, reasoning_content=None,
-               finish="stop"):
+               finish="stop", usage=None):
     message = {"role": "assistant", "content": text or None}
     if reasoning_content:
         message["reasoning_content"] = reasoning_content
     if tool_calls:
         message["tool_calls"] = tool_calls
-    return {
+    body = {
         "id": _hex("chatcmpl-"), "object": "chat.completion",
         "created": int(time.time()), "model": backend.model_id,
         "choices": [{"index": 0,
                      "finish_reason": "tool_calls" if tool_calls else finish,
                      "message": message}],
     }
+    if usage:
+        body["usage"] = _usage_body(usage)
+    return body
 
 
 def _responses_body(backend, text, tool_calls=None, finish="stop"):
@@ -411,7 +427,7 @@ def _responses_body(backend, text, tool_calls=None, finish="stop"):
 
 
 # --- HTTP handler -------------------------------------------------------------
-def make_handler(backend: Hub):
+def make_handler(backend: Hub, context_length: int | None = None):
     response_history: dict[str, list[dict]] = {}  # insertion-ordered
     response_history_lock = threading.Lock()
 
@@ -455,8 +471,10 @@ def make_handler(backend: Hub):
 
         def do_GET(self):
             if self.path.rstrip("/") == "/v1/models":
-                self._json(200, {"object": "list", "data": [
-                    {"id": backend.model_id, "object": "model", "owned_by": "local"}]})
+                model = {"id": backend.model_id, "object": "model", "owned_by": "local"}
+                if context_length:
+                    model["context_length"] = context_length
+                self._json(200, {"object": "list", "data": [model]})
             else:
                 self._json(404, {"error": "not found"})
 
@@ -481,12 +499,18 @@ def make_handler(backend: Hub):
             if path == "/v1/chat/completions":
                 msgs = _messages_from_chat(body)
                 if stream:
-                    self._sse_stream(_chat_stream(backend, msgs, **gen))
+                    opts = body.get("stream_options") or {}
+                    self._sse_stream(_chat_stream(
+                        backend, msgs, **gen,
+                        include_usage=bool(opts.get("include_usage")),
+                    ))
                 else:
-                    clean, reasoning, calls, finish = _collect_parts(backend, msgs, **gen)
+                    usage = {}
+                    clean, reasoning, calls, finish = _collect_parts(
+                        backend, msgs, **gen, usage=usage)
                     self._json(200, _chat_body(
                         backend, clean, calls, reasoning_content=reasoning,
-                        finish=finish,
+                        finish=finish, usage=usage,
                     ))
             elif path == "/v1/responses":
                 msgs = response_messages(body)
@@ -556,9 +580,31 @@ def configure_memory(wired_limit="auto", cache_limit="4GiB") -> None:
           f"buffer cache {cache_text}]")
 
 
+DEFAULT_CONTEXT_LENGTH = 131072
+
+
+def _checked_context_length(model_path, requested):
+    """The context window advertised on /v1/models: the requested size, or by
+    default 128K (less if the model was trained shorter). The model's trained
+    maximum (max_position_embeddings) is a hard ceiling for an explicit size."""
+    with open(os.path.join(os.path.expanduser(model_path), "config.json")) as f:
+        cfg = json.load(f)
+    trained = cfg.get("text_config", cfg).get("max_position_embeddings")
+    if trained is None:
+        raise ValueError(f"{model_path}/config.json has no max_position_embeddings")
+    if requested is None:
+        return min(DEFAULT_CONTEXT_LENGTH, int(trained))
+    if requested > trained:
+        raise ValueError(f"--context-length {requested} exceeds the model's "
+                         f"max_position_embeddings {trained}")
+    return int(requested)
+
+
 def serve(model_path: str, mtp_path: str | None, host="127.0.0.1", port=8000,
           debug=False, prefix_cache_dir="auto", prefix_cache="8GiB", depth=3,
-          dynamic_depth=True, dflash=None, wired_limit="auto", cache_limit="4GiB"):
+          dynamic_depth=True, dflash=None, wired_limit="auto", cache_limit="4GiB",
+          context_length=None):
+    context_length = _checked_context_length(model_path, context_length)
     configure_memory(wired_limit, cache_limit)
     # mtp_path None -> auto-detect <model>/mtp.safetensors; a given path that is
     # absent (or "" to force it) -> headless (pure AR).
@@ -575,12 +621,13 @@ def serve(model_path: str, mtp_path: str | None, host="127.0.0.1", port=8000,
             mtp_path = find_mtp(model_path)
         elif not os.path.exists(mtp_path):
             mtp_path = None
-        print(f"[{'MTP head: ' + mtp_path if mtp_path else 'headless (pure AR)'}]")
+        print(f"[MTP head: {mtp_path}]" if mtp_path else
+              "[no MTP sidecar; embedded heads / pair bundles still auto-detected]")
     backend = Hub(model_path, mtp_path, k=depth, debug=debug,
                   dynamic_depth=dynamic_depth,
                   prefix_cache_dir=prefix_cache_dir,
                   prefix_cache=prefix_cache, dflash_path=dflash)
-    httpd = ThreadingHTTPServer((host, port), make_handler(backend))
+    httpd = ThreadingHTTPServer((host, port), make_handler(backend, context_length))
     print(f"[serving {backend.model_id} on http://{host}:{port}  "
           f"(/v1/chat/completions, /v1/responses, /v1/models)]")
     httpd.serve_forever()
@@ -607,6 +654,11 @@ def parse_args(argv=None):
         default=True,
         help="adapt MTP depth from live full-depth acceptance (default: enabled)",
     )
+    ap.add_argument("--context-length", type=int, default=None,
+                    help="context window advertised on /v1/models (clients such "
+                         "as pi size compaction by it); must not exceed the "
+                         "model's max_position_embeddings (default: 131072, or "
+                         "the model's maximum if smaller)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--debug", action=argparse.BooleanOptionalAction, default=True,
@@ -646,7 +698,8 @@ def main():
           prefix_cache_dir=args.prefix_cache_dir,
           prefix_cache=args.prefix_cache, depth=max(args.depth, 0),
           dynamic_depth=args.dynamic_depth, dflash=args.dflash,
-          wired_limit=args.wired_limit, cache_limit=args.cache_limit)
+          wired_limit=args.wired_limit, cache_limit=args.cache_limit,
+          context_length=args.context_length)
 
 
 if __name__ == "__main__":

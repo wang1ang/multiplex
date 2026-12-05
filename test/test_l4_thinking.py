@@ -270,3 +270,47 @@ def test_scheduler_emit_records_finish_reason():
     req.out = [7]
     assert sched._emit(req, [8, 9, 10]) == ([8, 9], True)
     assert req.finish_reason == "length"
+
+
+def test_decode_keeps_structural_tags_marked_special():
+    # Qwen4 lists </think> and <tool_call> as special tokens; skipping them
+    # would leave the whole answer in reasoning_content and break tool calls.
+    from multiplex.kernel.hub import Hub
+
+    vocab = {1: "<think>", 2: "a", 3: "</think>", 4: "Hi", 5: "<tool_call>",
+             6: "</tool_call>", 7: "<|im_end|>"}
+
+    class Tok:
+        all_special_tokens = ["<think>", "</think>", "<tool_call>",
+                              "</tool_call>", "<|im_end|>"]
+        all_special_ids = [1, 3, 5, 6, 7]
+
+        def decode(self, ids, skip_special_tokens=False):
+            assert not skip_special_tokens
+            return "".join(vocab[i] for i in ids)
+
+    hub = Hub.__new__(Hub)
+    hub.tokenizer = Tok()
+    ids = [1, 2, 3, 4, 5, 6, 7]
+    assert hub._decode(ids) == "<think>a</think>Hi<tool_call></tool_call>"
+    assert hub._decode(ids, skip_special_tokens=False).endswith("<|im_end|>")
+
+
+def test_l5_chat_stream_sends_usage_chunk_when_asked():
+    import json
+    from multiplex.server import _chat_stream
+
+    class Backend:
+        model_id = "tiny"
+
+        def stream_message_parts(self, *_args, usage=None, **_kwargs):
+            yield "content", "hi"
+            usage.update(prompt_tokens=7, completion_tokens=3)
+            yield "finish_reason", "stop"
+
+    events = [e for e in _chat_stream(Backend(), [], 8, include_usage=True)
+              if e.startswith("data: {")]
+    last = json.loads(events[-1][len("data: "):])
+    assert last["choices"] == []
+    assert last["usage"] == {"prompt_tokens": 7, "completion_tokens": 3,
+                             "total_tokens": 10}
