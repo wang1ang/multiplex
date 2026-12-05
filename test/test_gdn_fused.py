@@ -1,5 +1,9 @@
-"""Fused GDN kernels must be bit-identical to mlx-lm's stock GatedDeltaNet
-chain (outputs, conv state and fp32 delta state) at every routed width."""
+"""Fused GDN kernels must match mlx-lm's stock GatedDeltaNet chain (outputs,
+conv state and fp32 delta state) at every routed width.
+
+They were bit-identical until mlx 0.32.5 changed the rounding of conv1d / silu /
+rms_norm; the stock chain now differs by about one bf16 ulp (fp32 state ~1e-5
+relative), so the comparison allows that much, measured at the tensor's scale."""
 import mlx.core as mx
 import mlx.nn as nn
 import pytest
@@ -11,6 +15,17 @@ from mlx_lm.models.qwen3_5.layers import GatedDeltaNet
 from multiplex.kernel import gdn_fused
 
 pytestmark = pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernels")
+
+
+# Allowed |a - b| relative to max|a|: one bf16 ulp; fp32 state drifts ~1e-5.
+_TOL = {mx.bfloat16: 2.0 ** -8, mx.float32: 1e-4}
+
+
+def _assert_matches(a, b):
+    assert a.dtype == b.dtype and a.shape == b.shape
+    scale = mx.max(mx.abs(a.astype(mx.float32))).item()
+    diff = mx.max(mx.abs(a.astype(mx.float32) - b.astype(mx.float32))).item()
+    assert diff <= _TOL[a.dtype] * scale, (a.dtype, diff, scale)
 
 
 def _mixer():
@@ -39,7 +54,7 @@ def _cache(m, B):
 
 @pytest.mark.parametrize("B", [1, 3])
 @pytest.mark.parametrize("S", [1, 2, 4, 33])
-def test_fused_matches_stock_bitwise(B, S):
+def test_fused_matches_stock(B, S):
     m = _mixer()
     x = (mx.random.normal((B, S, 256)) * 2).astype(mx.bfloat16)
     ref, got = _cache(m, B), ArraysCache(2)
@@ -48,8 +63,7 @@ def test_fused_matches_stock_bitwise(B, S):
     y_ref = m(x, None, ref)
     y_got = gdn_fused.forward(m, x, got)
     for a, b in [(y_ref, y_got), (ref[0], got[0]), (ref[1], got[1])]:
-        assert a.dtype == b.dtype and a.shape == b.shape
-        assert mx.array_equal(a, b).item()
+        _assert_matches(a, b)
 
 
 def test_routing_keeps_stock_for_masked_and_prefill_shapes():
@@ -63,7 +77,7 @@ def test_routing_keeps_stock_for_masked_and_prefill_shapes():
 
 @pytest.mark.parametrize("B", [1, 3])
 @pytest.mark.parametrize("S,n", [(4, 1), (4, 3), (9, 5), (33, 32)])
-def test_replay_matches_mixer_on_prefix_bitwise(B, S, n):
+def test_replay_matches_mixer_on_prefix(B, S, n):
     """Rollback replay from recorded verify inputs == re-running the stock
     mixer on the committed prefix (conv state and fp32 delta state)."""
     m = _mixer()
@@ -78,5 +92,4 @@ def test_replay_matches_mixer_on_prefix_bitwise(B, S, n):
     got.cache = [v + 0 for v in start.cache]       # restore_ssm
     gdn_fused.replay(m, rec, got, n)
     for a, b in [(ref[0], got[0]), (ref[1], got[1])]:
-        assert a.dtype == b.dtype and a.shape == b.shape
-        assert mx.array_equal(a, b).item()
+        _assert_matches(a, b)
