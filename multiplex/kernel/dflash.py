@@ -32,20 +32,17 @@ import mlx.core as mx
 import mlx.nn as nn
 from huggingface_hub import snapshot_download
 from mlx_lm.generate import generation_stream
-from mlx_lm.models.base import create_causal_mask
+from mlx_lm.layers.attention import create_causal_mask
+from mlx_lm.layers.rope import initialize_rope
 from mlx_lm.models.cache import KVCache, RotatingKVCache, can_trim_prompt_cache, make_prompt_cache
-from mlx_lm.models.qwen3 import MLP
-from mlx_lm.models.rope_utils import initialize_rope
+from mlx_lm.models.qwen3.layers import MLP
 from mlx_lm.sample_utils import make_sampler
 from mlx_lm.tokenizer_utils import TokenizerWrapper
 
+from multiplex.kernel.engine import text_stack
 from multiplex.lib.dspark.dflash2 import CandidateSelector, DFlashGroupedConv
 
-try:
-    import mlx_lm.models.gated_delta as _gd_mod
-    _HAS_GDN = True
-except ImportError:
-    _HAS_GDN = False
+from mlx_lm.layers.recurrent import gated_delta_update, normalize_qk
 
 
 _GDN_PATCH_LOCK = RLock()
@@ -197,20 +194,10 @@ class DFlashDraftModel(nn.Module):
         self.embed_scale = 1.0
 
     def bind(self, target_model):
-        if hasattr(target_model, "embed_tokens"):
-            inner = target_model
-        elif hasattr(target_model, "model") and hasattr(target_model.model, "embed_tokens"):
-            inner = target_model.model
-        elif (hasattr(target_model, "language_model") and
-              hasattr(target_model.language_model, "model") and
-              hasattr(target_model.language_model.model, "embed_tokens")):
-            inner = target_model.language_model.model
-        else:
-            raise AttributeError(f"Cannot find embed_tokens in {type(target_model).__name__}")
+        inner, _ = text_stack(target_model)
         self.embed_tokens = inner.embed_tokens
         self.embed_scale = getattr(self.embed_tokens, "embed_scale", getattr(inner, "embed_scale", 1.0))
-        lm = getattr(target_model, "language_model", target_model)
-        self.lm_head = getattr(target_model, "lm_head", None) or getattr(lm, "lm_head", None) or self.embed_tokens.as_linear
+        self.lm_head = getattr(target_model, "lm_head", None) or self.embed_tokens.as_linear
         return self
 
     def make_cache(self):
@@ -367,13 +354,7 @@ class _LayerHook:
 
 
 def _get_layers(model):
-    if hasattr(model, "model") and hasattr(model.model, "layers"):
-        return model.model.layers
-    if hasattr(model, "language_model") and hasattr(model.language_model, "layers"):
-        return model.language_model.layers
-    if hasattr(model, "layers"):
-        return model.layers
-    raise AttributeError(f"Cannot find layers in {type(model).__name__}")
+    return text_stack(model)[0].layers
 
 
 def _patch_model(model, layer_ids):
@@ -401,7 +382,7 @@ class _GDNStateCapture:
             raise
 
     def _patch(self):
-        from mlx_lm.models.qwen3_5 import GatedDeltaNet
+        from mlx_lm.models.qwen3_5.layers import GatedDeltaNet
         self._gdn_cls = GatedDeltaNet
         self._orig_call = GatedDeltaNet.__call__
         capture = self
@@ -409,7 +390,7 @@ class _GDNStateCapture:
         def _capturing_gdn_call(self_layer, inputs, mask=None, cache=None):
             B, S, _ = inputs.shape
             if self_layer.sharding_group is not None:
-                from mlx_lm.models.qwen3_5 import sum_gradients
+                from mlx.nn.layers.distributed import sum_gradients
                 inputs = sum_gradients(self_layer.sharding_group)(inputs)
             qkv = self_layer.in_proj_qkv(inputs)
             z = self_layer.in_proj_z(inputs).reshape(B, S, self_layer.num_v_heads, self_layer.head_v_dim)
@@ -420,7 +401,13 @@ class _GDNStateCapture:
             conv_input = mx.concatenate([conv_state, qkv], axis=1)
             capture.conv_data.append((conv_input, self_layer.conv_kernel_size))
             if cache is not None:
-                cache[0] = conv_input[:, -(self_layer.conv_kernel_size - 1):]
+                n_keep = self_layer.conv_kernel_size - 1
+                if cache.lengths is not None:
+                    ends = mx.clip(cache.lengths, 0, S)
+                    positions = (ends[:, None] + mx.arange(n_keep))[..., None]
+                    cache[0] = mx.take_along_axis(conv_input, positions, axis=1)
+                else:
+                    cache[0] = mx.contiguous(conv_input[:, -n_keep:, :])
             conv_out = nn.silu(self_layer.conv1d(conv_input))
             q, k, v = [
                 t.reshape(B, S, h, d)
@@ -431,15 +418,14 @@ class _GDNStateCapture:
                 )
             ]
             state = cache[1] if cache else None
-            inv_scale = k.shape[-1] ** -0.5
-            q = (inv_scale ** 2) * mx.fast.rms_norm(q, None, 1e-6)
-            k = inv_scale * mx.fast.rms_norm(k, None, 1e-6)
+            q, k = normalize_qk(q, k, inv_scale=self_layer.head_k_dim ** -0.5, eps=1e-6)
             capture._gdn_inputs.append((q, k, v, a, b, self_layer.A_log, self_layer.dt_bias, state, mask))
-            out, new_state = _gd_mod.gated_delta_update(
+            out, new_state = gated_delta_update(
                 q, k, v, a, b, self_layer.A_log, self_layer.dt_bias, state, mask, use_kernel=True
             )
             if cache is not None:
                 cache[1] = new_state
+                cache.advance(S)
             out = self_layer.norm(out, z)
             out = self_layer.out_proj(out.reshape(B, S, -1))
             if self_layer.sharding_group is not None:
@@ -480,7 +466,7 @@ class _GDNStateCapture:
             else:
                 q, k, v, a, b, A_log, dt_bias, init_state, mask = self._gdn_inputs[j]
                 n = accepted + 1
-                _, state = _gd_mod.gated_delta_update(
+                _, state = gated_delta_update(
                     q[:, :n], k[:, :n], v[:, :n], a[:, :n], b[:, :n],
                     A_log, dt_bias, init_state,
                     None if mask is None else mask[:, :n],
@@ -546,11 +532,6 @@ def stream_generate(
     draft_cache = make_prompt_cache(draft)
     draft.bind(model)
     _target_can_trim = can_trim_prompt_cache(target_cache)
-    if not _target_can_trim and not _HAS_GDN:
-        raise RuntimeError(
-            "This MLX model requires gated-delta rollback support, but "
-            "mlx_lm.models.gated_delta is unavailable."
-        )
     _capture = _GDNStateCapture() if not _target_can_trim else None
 
     try:

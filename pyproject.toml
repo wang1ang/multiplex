@@ -5,12 +5,15 @@ description = "Local LLM inference on mlx-lm: batched MTP speculative decoding w
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 urls = { Repository = "https://github.com/wang1ang/multiplex" }
 dependencies = [
     "huggingface-hub>=0.24",
-    "mlx>=0.32",
-    "mlx-lm>=0.31",
+    # mlx-lm main needs gather_qmm(global_scale), new in 0.32.3.
+    "mlx>=0.32.3",
+    # The kernel uses the 0.32.3 module layout (mlx_lm.layers, qwen3_5.layers,
+    # qwen4_exp); pinned to the commit Qwen3.8 MTP and Qwen4 were validated on.
+    "mlx-lm @ git+https://github.com/ml-explore/mlx-lm@3c5fda5c25b7a0822fbd5db7d4b9223a6f9a18ca",
     "numpy>=1.26",
     # Backend by platform. On macOS the `mlx` wheel pulls `mlx-metal` itself, so
     # nothing is needed here. On Linux it pulls no GPU backend at all — the CUDA
@@ -27,6 +30,9 @@ multiplex = "multiplex.server:main"
 
 [project.optional-dependencies]
 cli = ["prompt_toolkit>=3.0"]   # try_engine.py Chat CLI only
+# Qwen4 ships its tokenizer as checkpoint remote code (tiktoken). transformers
+# refuses to import that code unless xgrammar is installed too (it pulls torch).
+qwen4 = ["tiktoken>=0.7", "xgrammar>=0.1", "torch>=2.4"]  # transformers ignores torch < 2.4
 # For a CUDA 12 driver instead of 13. The cuda13 pin above still installs, so
 # swap it out afterwards as the README "Linux / CUDA" shows. mlx-cuda-12 does
 # not pull the CUDA headers, so add them here.
@@ -41,3 +47,6 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 include = ["multiplex*"]
+
+[dependency-groups]
+dev = ["pytest>=8"]

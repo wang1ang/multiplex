@@ -434,10 +434,11 @@ def build_prefill_embeds(model, token_ids: list[int],
 
     ``image_features`` is a list of [n_i, H] arrays, one per image, in prompt
     order. The count of IMAGE_TOKEN_ID positions must equal sum(n_i)."""
-    lm = model.language_model
-    embed_scale = lm.model.embed_scale
+    from multiplex.kernel.engine import text_stack
+    lm, _ = text_stack(model)
+    embed_scale = lm.embed_scale
     ids = mx.array([token_ids], dtype=mx.int32)
-    text_embeds = lm.model.embed_tokens(ids)          # [1, L, H], un-scaled
+    text_embeds = lm.embed_tokens(ids)                # [1, L, H], un-scaled
 
     if not image_features:
         return text_embeds

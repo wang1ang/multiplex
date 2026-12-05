@@ -5,7 +5,8 @@ import mlx.nn as nn
 import pytest
 from mlx.utils import tree_map
 from mlx_lm.models.cache import ArraysCache
-from mlx_lm.models.qwen3_5 import GatedDeltaNet, TextModelArgs
+from mlx_lm.models.qwen3_5.config import TextModelArgs
+from mlx_lm.models.qwen3_5.layers import GatedDeltaNet
 
 from multiplex.kernel import gdn_fused
 

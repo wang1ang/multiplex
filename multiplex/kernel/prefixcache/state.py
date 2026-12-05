@@ -12,9 +12,10 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import mlx.core as mx
-from mlx_lm.models.cache import ArraysCache, BatchKVCache
+from mlx.utils import tree_flatten
+from mlx_lm.models.cache import ArraysCache, CacheList
 
-from ..engine import BatchState, concat_kv, make_batch_cache, row_kv
+from ..engine import BatchState, assign_kv, concat_kv, make_batch_cache, row_kv
 
 if TYPE_CHECKING:
     from ..engine import Engine
@@ -48,18 +49,25 @@ class PrefixCacheState:
             if isinstance(c, ArraysCache):
                 block.append(None)
                 continue
-            keys, values, length = row_kv(c)
-            if start < 0 or pos > length or pos <= start:
-                raise ValueError(
-                    f"invalid attention block slice [{start}:{pos}] for length={length}"
-                )
-            k = keys[..., start:pos, :] + 0
-            v = values[..., start:pos, :] + 0
-            block.append([k, v])
-            leaves.extend([k, v])
+            part = self._clone_attention(c, start, pos)
+            block.append(part)
+            leaves.extend(v for _, v in tree_flatten(part))
         if leaves:
             mx.eval(*leaves)
         return block
+
+    @classmethod
+    def _clone_attention(cls, c, start: int, pos: int):
+        """``[k, v]`` for one attention cache; a CacheList (qwen4 attention +
+        indexer) gives one ``[k, v]`` per sub-cache."""
+        if isinstance(c, CacheList):
+            return [cls._clone_attention(sub, start, pos) for sub in c.caches]
+        keys, values, length = row_kv(c)
+        if start < 0 or pos > length or pos <= start:
+            raise ValueError(
+                f"invalid attention block slice [{start}:{pos}] for length={length}"
+            )
+        return [keys[..., start:pos, :] + 0, values[..., start:pos, :] + 0]
 
     def clone_ssm(self, cache: list[Any]):
         """Clone only SSM/ArraysCache state at a reusable boundary."""
@@ -129,17 +137,19 @@ class PrefixCacheState:
             parts = [block[layer_idx] for block in blocks if block[layer_idx] is not None]
             if not parts:
                 continue
-            keys, values = concat_kv(parts)
-            mx.eval(keys, values)
-            self._assign_attention(c, keys, values)
+            self._restore_attention(c, parts)
         return BatchState(cache=cache, lengths=[int(pos)])
+
+    @classmethod
+    def _restore_attention(cls, c, parts) -> None:
+        if isinstance(c, CacheList):
+            for i, sub in enumerate(c.caches):
+                cls._restore_attention(sub, [p[i] for p in parts])
+            return
+        keys, values = concat_kv(parts)
+        mx.eval(keys, values)
+        cls._assign_attention(c, keys, values)
 
     @staticmethod
     def _assign_attention(c, keys, values) -> None:
-        if isinstance(c, BatchKVCache):
-            c.keys, c.values = keys, values
-            c.offset = mx.array([keys.shape[2]])
-            c.left_padding = mx.array([0])
-            c._idx = keys.shape[2]
-        else:
-            c.state = [keys, values]
+        assign_kv(c, keys, values)

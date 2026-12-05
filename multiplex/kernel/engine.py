@@ -32,6 +32,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import mlx.core as mx
+import mlx.nn as nn
 from mlx_lm import load
 from mlx_lm.models.cache import (
     ArraysCache,
@@ -84,7 +85,24 @@ _ARCH_ALIAS_MODULES: tuple[tuple[str, str], ...] = (
     ("qwen3_5", "qwen3_5"),
     ("qwen3_6", "qwen3_5"),
     ("qwen3_next", "qwen3_5"),
+    ("qwen4", "qwen4_exp"),
 )
+
+
+def text_stack(model) -> tuple[Any, Any]:
+    """The text decoder stack of an mlx-lm ``Model`` and its text args.
+
+    The stack is the module that maps ids (or ``input_embeddings``) plus a
+    cache to final hidden states and owns ``embed_tokens`` and ``layers``:
+    ``model.model``, which multimodal models wrap as
+    ``model.model.language_model`` (qwen3_5, gemma4). The output projection is
+    ``model.lm_head`` unless the embeddings are tied. Multimodal args keep the
+    text config under ``args.text``.
+    """
+    inner = model.model
+    inner = getattr(inner, "language_model", inner)
+    args = getattr(model.args, "text", model.args)
+    return inner, args
 
 
 def env_flag(name: str, default: str) -> bool:
@@ -116,6 +134,20 @@ def row_kv(c):
     return c.keys[..., :n, :], c.values[..., :n, :], n
 
 
+def assign_kv(c, keys, values) -> None:
+    """Load one row's ``[1, H, L, D]`` K/V into an empty attention cache. mlx-lm
+    0.32's KVCache state carries the offset: ``(keys, values, offset)``."""
+    if isinstance(c, BatchKVCache):
+        c.keys, c.values = keys, values
+        c.offset = mx.array([keys.shape[2]])
+        c.left_padding = mx.array([0])
+        c._idx = keys.shape[2]
+    elif type(c) is KVCache:
+        c.state = (keys, values, keys.shape[2])
+    else:
+        raise TypeError(f"cannot load K/V into {type(c).__name__}")
+
+
 def concat_kv(parts):
     """Join per-block ``[k, v]`` deltas along the sequence axis into new
     arrays (a single part is copied, never aliased)."""
@@ -123,6 +155,64 @@ def concat_kv(parts):
         return (mx.concatenate([p[0] for p in parts], axis=2),
                 mx.concatenate([p[1] for p in parts], axis=2))
     return parts[0][0] + 0, parts[0][1] + 0
+
+
+# Tokenizers that ship only as checkpoint remote code (tokenizer_config.json
+# auto_map). Opt in per class, after reading the code, rather than trusting any
+# checkpoint: Qwen4Tokenizer is tiktoken + the Qwen4 chat encoder.
+_REMOTE_CODE_TOKENIZERS = {"Qwen4Tokenizer"}
+
+
+def _tokenizer_kwargs(load_path: str) -> dict:
+    path = os.path.join(load_path, "tokenizer_config.json")
+    if not os.path.isfile(path):
+        return {}
+    with open(path, encoding="utf-8") as f:
+        cls = json.load(f).get("tokenizer_class")
+    if cls in _REMOTE_CODE_TOKENIZERS:
+        return {"tokenizer_config": {"trust_remote_code": True}}
+    return {}
+
+
+def _fold_ngram_weight_scale(weights: dict[str, mx.array]) -> dict[str, mx.array]:
+    """oMLX qwen4 checkpoints carry one ``ngram_embedding.weight_scale`` per
+    sharded n-gram table: a scalar the runtime multiplies into each looked-up
+    row (oMLX ``mlx_vlm_qwen4_exp_compat/virtual_ple.py``). mlx-lm has no such
+    parameter, so fold it into the table: affine dequant is ``s*q + b``, so
+    scaling scales and biases (or a float weight) by c is exact."""
+    for key in [k for k in weights if k.endswith("ngram_embedding.weight_scale")]:
+        c = weights.pop(key)
+        if c.size != 1:
+            raise ValueError(f"{key}: expected a scalar, got shape {c.shape}")
+        prefix = key[: -len("weight_scale")] + "shards."
+        shard_keys = [k for k in weights if k.startswith(prefix)]
+        quantized = any(k.endswith(".scales") for k in shard_keys)
+        targets = [k for k in shard_keys
+                   if k.endswith((".scales", ".biases") if quantized else ".weight")]
+        if not targets:
+            raise ValueError(f"{key}: no n-gram shards found under {prefix}*")
+        if c.item() == 1.0:
+            continue
+        for k in targets:
+            weights[k] = (weights[k] * c.reshape(())).astype(weights[k].dtype)
+    return weights
+
+
+def _install_checkpoint_fixups() -> None:
+    try:
+        from mlx_lm.models.qwen4_exp import model as qwen4_model
+    except ImportError:
+        return
+    cls = qwen4_model.Model
+    if getattr(cls.sanitize, "_multiplex_fixup", False):
+        return
+    stock = cls.sanitize
+
+    def sanitize(self, weights):
+        return stock(self, _fold_ngram_weight_scale(weights))
+
+    sanitize._multiplex_fixup = True
+    cls.sanitize = sanitize
 
 
 def _maybe_register_model_type_alias(load_path: str) -> None:
@@ -270,6 +360,41 @@ class _GDNMixerProxy:
         return getattr(self._mixer, name)
 
 
+class _PLEProxy:
+    """Transparent proxy around a per-layer-embedding block (qwen4) that
+    records its inputs on the verify forward, like ``_GDNMixerProxy``. The PLE
+    keeps recurrent state in its layer's ArraysCache (slot 2: short-conv tail,
+    slot 3: n-gram token history), so a speculative rollback must re-advance it
+    over the committed prefix too."""
+
+    def __init__(self, ple, engine, idx: int):
+        self._ple = ple
+        self._eng = engine
+        self._idx = idx
+
+    def __call__(self, hidden, ids, cache=None, *, mask=None):
+        if self._eng._gdn_capture_on:
+            self._eng._ple_inputs[self._idx] = (hidden, ids, mask)
+        return self._ple(hidden, ids, cache, mask=mask)
+
+    def __getattr__(self, name):
+        return getattr(self._ple, name)
+
+
+class _PreMixerTap(nn.Module):
+    """Stands in for a hyper-connection trunk's final mixer so the trunk returns
+    its pre-mixer streams ``[B, L, hc*H]``: that is the hidden the MTP head reads
+    (vLLM qwen4_exp MTP). ``Engine.logits`` applies the real mixer, kept here so
+    its weights stay in the model tree."""
+
+    def __init__(self, mixer):
+        super().__init__()
+        self.mixer = mixer
+
+    def __call__(self, h):
+        return h
+
+
 class Engine:
     """Loads a model. Runs correct batched forwards. Nothing else."""
 
@@ -288,13 +413,16 @@ class Engine:
         t0 = time.time()
         load_path = _resolve_load_path(model_path)
         _maybe_register_model_type_alias(load_path)
-        self.model, self.tokenizer = load(load_path)
-        # mlx-lm's multimodal wrappers (e.g. gemma4) expose the text stack under
-        # ``.language_model``; a plain text model (e.g. gemma4_text, used as the
-        # target of an assistant-pair bundle) IS the text stack. Alias it so the
-        # forward paths below can always go through ``.language_model``.
-        if not hasattr(self.model, "language_model"):
-            self.model.language_model = self.model
+        _install_checkpoint_fixups()
+        self.model, self.tokenizer = load(load_path, **_tokenizer_kwargs(load_path))
+        self.text_model, self.text_args = text_stack(self.model)
+        # Hyper-connection trunks (qwen4): "hidden" is the pre-mixer stream
+        # stack; logits() mixes it down before the output projection.
+        self.final_mixer = None
+        mixer = getattr(self.text_model, "hyper_connection_mixer", None)
+        if mixer is not None:
+            self.text_model.hyper_connection_mixer = _PreMixerTap(mixer)
+            self.final_mixer = mixer
         self.model_path = load_path
         self.load_seconds = time.time() - t0
         # The most recent forward's trunk cache. An external drafter (Gemma
@@ -319,6 +447,8 @@ class Engine:
         self._gdn_capture_on = False
         self._gdn_inputs: dict = {}
         self._gdn_layers: list = []
+        self._ple_inputs: dict = {}
+        self._ple_layers: list = []
         self._setup_gdn_capture()
         # Small-M quantized matmul for verify widths 5..16 (multiplex/lib/dspark):
         # calibrated per shape at load (numerics + speed race on this chip), then
@@ -341,7 +471,7 @@ class Engine:
         instance-scoped rather than a global monkey-patch. Idempotent."""
         if self._hidden_tap_ids is not None:
             return
-        layers = self.model.language_model.model.layers
+        layers = self.text_model.layers
         ids = [int(i) for i in layer_ids]
         store: list = [None] * len(ids)
         for slot, lid in enumerate(ids):
@@ -365,11 +495,18 @@ class Engine:
         This projects every sequence position.  Call :meth:`last_logits` when
         only the final position is needed (for example after prefill).
         """
-        lm = self.model.language_model
         with small_m_qmm.small_m_matmul(self.small_m_ids):
-            if lm.args.tie_word_embeddings:
-                return lm.model.embed_tokens.as_linear(hidden)
-            return lm.lm_head(hidden)
+            if self.final_mixer is not None:
+                hidden = self.final_mixer(hidden)
+            return self.project(hidden)
+
+    def project(self, hidden: mx.array) -> mx.array:
+        """The output projection alone, over a mixed-down ``[..., H]`` hidden
+        (an MTP head with its own final mixer projects through this)."""
+        with small_m_qmm.small_m_matmul(self.small_m_ids):
+            if self.text_args.tie_word_embeddings:
+                return self.text_model.embed_tokens.as_linear(hidden)
+            return self.model.lm_head(hidden)
 
     def last_logits(self, hidden: mx.array) -> mx.array:
         """Project only the final hidden position to vocabulary logits.
@@ -406,7 +543,7 @@ class Engine:
     def prefill(self, state: BatchState, ids: list[int]) -> mx.array:
         """Feed one prefill piece into a single-row state."""
         piece = mx.array([ids], dtype=mx.int32)
-        h = self.model.language_model.model(piece, cache=state.cache)
+        h = self.text_model(piece, cache=state.cache)
         mx.eval(h, *(c.state for c in state.cache))
         state.lengths[0] += len(ids)
         self.last_trunk_cache = state.cache
@@ -419,7 +556,7 @@ class Engine:
         from spliced text+image embeds). The trunk already accepts
         ``input_embeddings`` and applies its own embed_scale, so this is a thin
         passthrough parallel to ``prefill``. Advances the row by L."""
-        h = self.model.language_model.model(None, cache=state.cache,
+        h = self.text_model(None, cache=state.cache,
                                              input_embeddings=embeds)
         mx.eval(h, *(c.state for c in state.cache))
         state.lengths[0] += int(embeds.shape[1])
@@ -436,7 +573,7 @@ class Engine:
         k = int(tokens.shape[1])
         self._gdn_capture_on = bool(self._gdn_layers)
         with small_m_qmm.small_m_matmul(self.small_m_ids):
-            h = self.model.language_model.model(tokens, cache=state.cache)
+            h = self.text_model(tokens, cache=state.cache)
         self._gdn_capture_on = False
         state.lengths = [n + k for n in state.lengths]
         self.last_trunk_cache = state.cache
@@ -470,7 +607,7 @@ class Engine:
         the verify forward, enabling GDN-only speculative rollback. No-op for
         models without GDN layers (their rollback needs no SSM replay)."""
         try:
-            layers = self.model.language_model.model.layers
+            layers = self.text_model.layers
         except AttributeError:
             return
         want_fused = env_flag("MULTIPLEX_GDN_FUSED", "1")
@@ -483,6 +620,14 @@ class Engine:
                 proxy = _GDNMixerProxy(mixer, self, i, fused=why is None)
                 layer.linear_attn = proxy
                 self._gdn_layers.append((i, proxy))
+            ple = getattr(layer, "ple", None)
+            if ple is not None:
+                if mixer is None or type(mixer).__name__ != "GatedDeltaNet":
+                    raise NotImplementedError(
+                        f"layer {i}: PLE outside a GatedDeltaNet layer has no rollback")
+                proxy = _PLEProxy(ple, self, i)
+                layer.ple = proxy
+                self._ple_layers.append((i, proxy))
 
     def rollback_ssm_replay(self, state: BatchState, snap: list, m: int) -> None:
         """Roll the GDN (SSM) recurrent state back to the committed position
@@ -497,10 +642,16 @@ class Engine:
         Layers on the fused path replay only the recurrence from the inputs
         recorded during verify (``gdn_fused.replay``), skipping in_proj too.
         Requires a prior ``forward`` (verify) to have captured the inputs.
+        PLE blocks (qwen4) share their GDN layer's ArraysCache and are replayed
+        the same way, from their captured inputs.
         """
         self.restore_ssm(state, snap)
         self._gdn_capture_on = False
         n = m + 1
+        for idx, ple in self._ple_layers:
+            hidden, ids, mask = self._ple_inputs[idx]
+            ple(hidden[:, :n], ids[:, :n], state.cache[idx],
+                mask=None if mask is None else mask[..., :n])
         for idx, mixer in self._gdn_layers:
             kind, rec = self._gdn_inputs[idx]
             if kind == "fused":
@@ -563,6 +714,11 @@ class Engine:
         return BatchState(cache=merged, lengths=lengths)
 
     def _merge_layer(self, caches):
+        if isinstance(caches[0], CacheList):
+            return CacheList(*(
+                self._merge_layer([c.caches[i] for c in caches])
+                for i in range(len(caches[0].caches))
+            ))
         if isinstance(caches[0], ArraysCache):
             out = ArraysCache(len(caches[0].cache))
             out.cache = [

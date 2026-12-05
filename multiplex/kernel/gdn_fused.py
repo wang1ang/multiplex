@@ -4,8 +4,9 @@ Adapted from MTPLX's mtplx/kernels/gdn_conv_norm.py (rows variant) and
 gdn_step_fused.py, re-derived for mlx-lm's qwen3_5 GatedDeltaNet numerics
 (the MTPLX originals target a sigmoid-gated, l2norm family):
 
-  * q/k norm is mlx-lm's ``(1/D) * rms_norm(q)`` / ``D^-0.5 * rms_norm(k)``
-    (eps on the MEAN of squares, scale applied as a bf16 scalar), not l2norm;
+  * q/k norm is mlx-lm's ``normalize_qk``: ``(1/D) * rms_norm(q)`` /
+    ``D^-0.5 * rms_norm(k)`` with eps ``1e-6/D`` on the MEAN of squares (the
+    reference l2norm eps), scale applied as a bf16 scalar;
   * the output norm gate is silu (Qwen3NextRMSNormGated), not sigmoid;
   * every bf16 rounding point of the stock chain (conv1d out, sigmoid, silu
     product, rms_norm out, scale, softplus, beta, recurrence out) is kept, so
@@ -112,7 +113,7 @@ _ROWS_SRC = """
       vals[tid] = sv;
       threadgroup_barrier(mem_flags::mem_threadgroup);
       const float inv = metal::precise::rsqrt(
-          head_sumsq(vals, tot, sg, 0, lane) / 128.0f + 1e-6f);
+          head_sumsq(vals, tot, sg, 0, lane) / 128.0f + 1e-6f / 128.0f);
       const float n = (float)(T)(sv * inv);
       if (head < HK) {
         q_out[(b * S + s) * QK + c] = (T)(n * qs);
@@ -178,9 +179,9 @@ _STEP_SRC = """
     {
       const float x = (tid < 128) ? qn[tid] : kn[tid - 128];
       const float qinv = metal::precise::rsqrt(
-          head_sumsq(qn, tot + 0, sg, 0, lane) / 128.0f + 1e-6f);
+          head_sumsq(qn, tot + 0, sg, 0, lane) / 128.0f + 1e-6f / 128.0f);
       const float kinv = metal::precise::rsqrt(
-          head_sumsq(kn, tot + 1, sg, 4, lane) / 128.0f + 1e-6f);
+          head_sumsq(kn, tot + 1, sg, 4, lane) / 128.0f + 1e-6f / 128.0f);
       if (tid < 128) {
         qn[tid] = (float)(T)((float)(T)(x * qinv) * (float)(T)(1.0f / 128.0f));
       } else {
@@ -255,9 +256,14 @@ def _step_kernel():
 
 
 def unsupported_reason(mixer) -> str | None:
-    """Why ``mixer`` (an mlx-lm qwen3_5/qwen3_next GatedDeltaNet) can't use
-    these kernels, or None if it can."""
-    from mlx_lm.models.qwen3_next import Qwen3NextRMSNormGated
+    """Why ``mixer`` (an mlx-lm GatedDeltaNet) can't use these kernels, or
+    None if it can."""
+    from mlx_lm.models.qwen3_5.layers import GatedDeltaNet
+    from mlx_lm.models.qwen3_next.layers import Qwen3NextRMSNormGated
+    # Other GatedDeltaNet classes (e.g. qwen4_exp's sigmoid-gated one) share the
+    # name but not these numerics or attribute names.
+    if not isinstance(mixer, GatedDeltaNet):
+        return f"{type(mixer).__module__}.{type(mixer).__name__} is not qwen3_5's GatedDeltaNet"
     if not mx.metal.is_available():
         return "the kernels are Metal shaders; this backend is not Metal"
     checks = [
@@ -292,7 +298,7 @@ def forward(m, inputs: mx.array, cache, record: dict | None = None) -> mx.array:
     ``record`` (S >= 2 only) receives the projected recurrence inputs so a
     speculative rollback can ``replay`` a committed prefix without re-running
     the in_proj GEMVs or the conv/norm kernel."""
-    from mlx_lm.models.gated_delta import gated_delta_update
+    from mlx_lm.layers.recurrent import gated_delta_update
 
     B, S, _ = inputs.shape
     Hk, Hv, C = m.num_k_heads, m.num_v_heads, m.conv_dim
@@ -341,7 +347,7 @@ def replay(m, rec: dict, cache, n: int) -> None:
     per-step inputs). Re-running the mixer instead recomputes in_proj at
     width n, and the quantized GEMV is width-dependent at n == 1 (M=1 vs M>1
     kernels round differently), so that path drifts from the verify pass."""
-    from mlx_lm.models.gated_delta import gated_delta_update
+    from mlx_lm.layers.recurrent import gated_delta_update
 
     stream = mx.concatenate([cache[0], rec["qkv"][:, :n]], axis=1)
     cache[0] = stream[:, n:n + CONV_K - 1]

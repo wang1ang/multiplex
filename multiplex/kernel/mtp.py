@@ -26,11 +26,12 @@ import json
 
 import mlx.core as mx
 import mlx.nn as nn
-from mlx_lm.models.cache import KVCache, BatchKVCache
-from mlx_lm.models.base import create_attention_mask
-import mlx_lm.models.qwen3_5 as q5
+from mlx_lm.models.cache import KVCache, BatchKVCache, CacheList
+from mlx_lm.layers.attention import create_attention_mask
+from mlx_lm.models.qwen3_5.config import TextModelArgs
+from mlx_lm.models.qwen3_5.layers import DecoderLayer
 
-from .engine import concat_kv, pair_layout, row_kv
+from .engine import assign_kv, concat_kv, pair_layout, row_kv
 
 
 def find_mtp(model_path: str) -> str | None:
@@ -207,7 +208,7 @@ class MTPHead(nn.Module):
     depth-1 template and is byte-identical to the previous single-layer head.
     """
 
-    def __init__(self, targs: q5.TextModelArgs, n_layers: int = 1):
+    def __init__(self, targs: TextModelArgs, n_layers: int = 1):
         super().__init__()
         eps = targs.rms_norm_eps
         self.pre_fc_norm_embedding = nn.RMSNorm(targs.hidden_size, eps=eps)
@@ -216,7 +217,7 @@ class MTPHead(nn.Module):
         # Stacked full-attention draft layers: layer_idx = full_attention_interval - 1
         # (the same full-attention slot for every draft layer).
         fa_idx = targs.full_attention_interval - 1
-        self.layers = [q5.DecoderLayer(targs, fa_idx) for _ in range(max(int(n_layers), 1))]
+        self.layers = [DecoderLayer(targs, fa_idx) for _ in range(max(int(n_layers), 1))]
         self.norm = nn.RMSNorm(targs.hidden_size, eps=eps)
 
     def __call__(self, embed: mx.array, hidden: mx.array, cache) -> mx.array:
@@ -272,9 +273,9 @@ def build_qwen_head(engine, mtp_path: str):
     projection via ``engine.logits``.
     """
     cfg = engine.model.args.text_config
-    targs = q5.TextModelArgs.from_dict(cfg)
+    targs = TextModelArgs.from_dict(cfg)
     head = MTPHead(targs, n_layers=_num_mtp_layers(engine.model_path))
-    head.embed = engine.model.language_model.model.embed_tokens
+    head.embed = engine.text_model.embed_tokens
     qc = _quant_config(engine.model_path)
 
     raw = mx.load(mtp_path)
@@ -322,6 +323,142 @@ def build_qwen_head(engine, mtp_path: str):
     return head
 
 
+def _weight_map(model_path: str) -> dict[str, str]:
+    """The safetensors index's tensor -> shard map; {} for a single-file model."""
+    index = os.path.join(model_path, "model.safetensors.index.json")
+    if not os.path.isfile(index):
+        return {}
+    with open(index, encoding="utf-8") as f:
+        return json.load(f).get("weight_map", {})
+
+
+def _embedded_mtp_shards(model_path: str) -> list[str]:
+    """Shards of a checkpoint that carries ``mtp.*`` inside its main weights
+    (no sidecar); [] when there are none."""
+    return sorted({os.path.join(model_path, v)
+                   for k, v in _weight_map(model_path).items() if k.startswith("mtp.")})
+
+
+class Qwen4MTPHead(nn.Module):
+    """Qwen4 (qwen4_exp) MTP head, per vLLM ``qwen4_exp/nvidia/mtp.py``.
+
+    The trunk hidden it reads is the pre-mixer hyper-connection stack
+    ``[B, L, hc*H]`` (the engine's hidden for this family). It is RMS-normed as
+    one ``hc*H`` vector, each stream goes through the shared ``fc_hidden``, and
+    ``fc_embedding(norm(embed))`` is added to every stream with unit weight
+    (as the trunk tiles its embeddings). One QSA full-attention DecoderLayer
+    (no PLE) follows; its output stack chains into the next draft step, and the
+    head's own mixer feeds the trunk's output projection for draft logits.
+    """
+
+    def __init__(self, targs, project, n_layers: int = 1):
+        super().__init__()
+        from mlx_lm.models.qwen4_exp.layers import (
+            DecoderLayer as Qwen4Layer, GatedResidual, RMSNorm as Qwen4RMSNorm)
+
+        d, eps = targs.hidden_size, targs.rms_norm_eps
+        self.hc = targs.hc_count
+        self.pre_fc_norm_embedding = Qwen4RMSNorm(d, eps=eps)
+        self.pre_fc_norm_hidden = Qwen4RMSNorm(self.hc * d, eps=eps)
+        self.fc_embedding = nn.Linear(d, d, bias=False)
+        self.fc_hidden = nn.Linear(d, d, bias=False)
+        # Build the draft layer from a full-attention trunk slot without PLE.
+        slot = next(i for i, t in enumerate(targs.layer_types)
+                    if t == "full_attention" and i + 1 not in targs.ple_layer_ids)
+        self.layers = [Qwen4Layer(targs, layer_idx=slot)
+                       for _ in range(max(int(n_layers), 1))]
+        self.hyper_connection_mixer = GatedResidual(targs, use_combine=False)
+        self._project = project
+
+    @staticmethod
+    def make_layer_cache():
+        return CacheList(KVCache(), KVCache())
+
+    def __call__(self, embed: mx.array, hidden: mx.array, cache) -> mx.array:
+        b, l, _ = hidden.shape
+        e = self.fc_embedding(self.pre_fc_norm_embedding(embed))
+        h = self.pre_fc_norm_hidden(hidden).reshape(b, l, self.hc, -1)
+        x = (self.fc_hidden(h) + e[:, :, None, :]).reshape(b, l, -1)
+        mask = create_attention_mask(e, cache[0][0])
+        for layer, layer_cache in zip(self.layers, cache):
+            x = layer(x, mask=mask, conv_mask=None, cache=layer_cache, ids=None)
+        return x
+
+    def logits(self, post: mx.array) -> mx.array:
+        return self._project(self.hyper_connection_mixer(post))
+
+
+def _qwen4_norms_folded(keys) -> bool:
+    """Whether checkpoint norms already hold ``1 + w``: the rule mlx-lm's
+    qwen4_exp sanitize applies to the trunk (HF / mlx-vlm layouts store ``w``)."""
+    return not any(
+        k.startswith("model.language_model.")
+        or (k.startswith("language_model.") and ".ngram_embedding.shards." in k)
+        for k in keys)
+
+
+def build_qwen4_head(engine, shards: list[str]):
+    """Build the Qwen4 MTP head from the ``mtp.*`` tensors of the main shards."""
+    from mlx_lm.models.qwen4_exp.checkpoint import _FOLD_ONE, _merge_linears
+
+    with open(os.path.join(engine.model_path, "config.json")) as f:
+        cfg = json.load(f)
+    targs = engine.text_args
+    head = Qwen4MTPHead(targs, engine.project,
+                        n_layers=_num_mtp_layers(engine.model_path))
+
+    weights = {}
+    for path in shards:
+        weights.update({k[len("mtp."):]: v for k, v in mx.load(path).items()
+                        if k.startswith("mtp.")})
+    # As the trunk sanitize does: the block inject is the tail of the mix down.
+    for k in [k for k in weights if k.endswith("block_inject_weight.weight")]:
+        p = k[: -len("block_inject_weight.weight")]
+        _merge_linears(weights, [p + "input_mix_weight_down",
+                                 p + "block_inject_weight"],
+                       target=p + "input_mix_weight_down")
+
+    # Every norm in the head is a (1 + w) RMSNorm (vLLM: GemmaRMSNorm, and the
+    # trunk's _FOLD_ONE set). Fold unless the checkpoint already did; refuse a
+    # checkpoint whose norm statistics contradict its layout.
+    folded = _qwen4_norms_folded(_weight_map(engine.model_path).keys())
+    fold_names = _FOLD_ONE + ("pre_fc_norm_embedding.weight", "pre_fc_norm_hidden.weight")
+    norms = [k for k in weights if k.endswith(fold_names)]
+    stray = [k for k in weights if "norm" in k.rsplit(".", 2)[-2] and k not in norms]
+    if stray:
+        raise ValueError(f"MTP norms with unknown encoding: {stray}")
+    # Learned w can be large (hc_norm means reach ~3), so magnitude says
+    # nothing; a non-positive mean scale, though, is impossible once folded.
+    nonpos = [k for k in norms if float(mx.mean(weights[k].astype(mx.float32))) <= 0]
+    if folded and nonpos:
+        raise ValueError(
+            f"MTP norms: layout says folded (1 + w) but {nonpos} have a "
+            f"non-positive mean scale; refusing to guess the encoding")
+    if not folded:
+        for k in norms:
+            weights[k] = 1.0 + weights[k]
+
+    # Mixed precision: per-module overrides in config.quantization, else the
+    # checkpoint default. Only modules that ship .scales are quantized.
+    q = cfg.get("quantization") or {}
+    default = {"group_size": int(q.get("group_size", 64)),
+               "bits": int(q.get("bits", 4)), "mode": q.get("mode", "affine")}
+    scaled = {k[: -len(".scales")] for k in weights if k.endswith(".scales")}
+
+    def is_quantized(path, _module):
+        if path not in scaled:
+            return False
+        o = q.get("mtp." + path)
+        return dict(o) if isinstance(o, dict) else dict(default)
+
+    nn.quantize(head, class_predicate=is_quantized)
+    _require_all_weights_consumed(head, weights, shards[0])
+    head.load_weights(list(weights.items()), strict=True)
+    head.embed = engine.text_model.embed_tokens
+    head.eval()
+    return head
+
+
 class GemmaHead:
     """Gemma 4 external-drafter MTP head (MTPLX assistant-backed).
 
@@ -347,7 +484,7 @@ class GemmaHead:
         # ends up holding the last-written K/V per layer_type.
         self._sliding_src = int(sliding_src)
         self._full_src = int(full_src)
-        text_model = engine.model.language_model.model
+        text_model = engine.text_model
         self.embed = text_model.embed_tokens
         self._embed_scale = float(getattr(text_model, "embed_scale", 1.0))
         self._last_logits = None
@@ -470,15 +607,58 @@ def build_gemma_head(engine, assistant_dir: str):
     load_gemma4_assistant_model = _import_gemma_assistant()
 
     assistant = load_gemma4_assistant_model(assistant_dir)
-    # bind() wires the trunk's embed_tokens/embed_scale and reads layer_types;
-    # it accepts the mlx-lm wrapper (uses .language_model.model / .text_model).
-    assistant.bind(engine.model)
+    # bind() wires the trunk's embed_tokens/embed_scale and reads layer_types
+    # from ``target.text_model`` when present: hand it the engine, whose
+    # text_model is the resolved text stack (mlx-lm 0.32 nests it per model).
+    assistant.bind(engine)
 
-    text_model = engine.model.language_model.model
+    text_model = engine.text_model
     layer_types = [l.layer_type for l in text_model.layers]
     full_src = max(i for i, t in enumerate(layer_types) if t == "full_attention")
     sliding_src = max(i for i, t in enumerate(layer_types) if t == "sliding_attention")
     return GemmaHead(engine, assistant, sliding_src=sliding_src, full_src=full_src)
+
+
+def _merge_draft(caches: list):
+    if isinstance(caches[0], CacheList):
+        return CacheList(*(_merge_draft([c.caches[i] for c in caches])
+                           for i in range(len(caches[0].caches))))
+    return BatchKVCache.merge(caches)
+
+
+def _extract_draft_row(c, row: int):
+    if isinstance(c, CacheList):
+        return CacheList(*(_extract_draft_row(sub, row) for sub in c.caches))
+    if hasattr(c, "extract"):
+        return c.extract(row)
+    single = KVCache()
+    if c.keys is not None:
+        single.keys = mx.contiguous(c.keys[row:row + 1, :, :c.offset, :])
+        single.values = mx.contiguous(c.values[row:row + 1, :, :c.offset, :])
+        single.offset = int(c.offset)
+    return single
+
+
+def _filter_draft(c, keep: list[int]) -> None:
+    """Plain KVCache has no filter(), so slice its [B, H, L, D] keys/values."""
+    if isinstance(c, CacheList):
+        for sub in c.caches:
+            _filter_draft(sub, keep)
+    elif hasattr(c, "filter"):
+        c.filter(keep)
+    elif c.keys is not None:
+        c.keys = c.keys[keep]
+        c.values = c.values[keep]
+
+
+def _restore_draft(c, parts: list) -> None:
+    if isinstance(c, CacheList):
+        for i, sub in enumerate(c.caches):
+            _restore_draft(sub, [p[i] for p in parts])
+        return
+    keys, values = concat_kv(parts)
+    mx.eval(keys, values)
+    assign_kv(c, keys, values)
 
 
 class Drafter:
@@ -520,7 +700,8 @@ class Drafter:
     supports_batching = True
 
     def make_cache(self) -> list:
-        return [KVCache() for _ in range(self.n_layers)]
+        make = getattr(self.head, "make_layer_cache", None) or KVCache
+        return [make() for _ in range(self.n_layers)]
 
     def update_prefill_context(self, engine, hidden, previous):
         return hidden[:, -1:, :]
@@ -551,33 +732,17 @@ class Drafter:
         if len(caches) == 1:
             return caches[0]
         n = len(caches[0])
-        return [BatchKVCache.merge([cache[li] for cache in caches]) for li in range(n)]
+        return [_merge_draft([cache[li] for cache in caches]) for li in range(n)]
 
     @staticmethod
     def extract_cache_row(cache: list, row: int) -> list:
-        out = []
-        for c in cache:
-            if hasattr(c, "extract"):
-                out.append(c.extract(row))
-                continue
-            single = KVCache()
-            if c.keys is not None:
-                single.keys = mx.contiguous(c.keys[row:row + 1, :, :c.offset, :])
-                single.values = mx.contiguous(c.values[row:row + 1, :, :c.offset, :])
-                single.offset = int(c.offset)
-            out.append(single)
-        return out
+        return [_extract_draft_row(c, row) for c in cache]
 
     @staticmethod
     def filter_cache(cache: list, keep: list[int]) -> None:
-        """Keep only rows ``keep`` in every draft-layer KVCache. Plain KVCache has
-        no filter(), so slice its [B, H, L, D] keys/values by row."""
+        """Keep only rows ``keep`` in every draft-layer cache."""
         for c in cache:
-            if hasattr(c, "filter"):
-                c.filter(keep)
-            elif c.keys is not None:
-                c.keys = c.keys[keep]
-                c.values = c.values[keep]
+            _filter_draft(c, keep)
 
     @staticmethod
     def _row_view(c, row: int | None = None):
@@ -615,9 +780,13 @@ class Drafter:
         mtp_end = max(0, pos - 1)
         if mtp_end <= mtp_start:
             return [None] * len(cache)
-        blocks = []
         leaves = []
-        for c in cache:
+
+        def clone(c):
+            # A CacheList layer (qwen4: attention KV + QSA indexer keys) clones
+            # each sub-cache over the same positions.
+            if isinstance(c, CacheList):
+                return [clone(sub) for sub in c.caches]
             keys, values, length = self._row_view(c, row=row)
             if mtp_end > length:
                 raise ValueError(
@@ -626,8 +795,10 @@ class Drafter:
                 )
             k = keys[..., mtp_start:mtp_end, :] + 0
             v = values[..., mtp_start:mtp_end, :] + 0
-            blocks.append([k, v])
             leaves.extend([k, v])
+            return [k, v]
+
+        blocks = [clone(c) for c in cache]
         mx.eval(*leaves)
         return blocks
 
@@ -643,9 +814,7 @@ class Drafter:
             ]
             if not parts:
                 continue
-            keys, values = concat_kv(parts)
-            mx.eval(keys, values)
-            c.state = [keys, values]
+            _restore_draft(c, parts)
         return cache
 
     def append_history(self, cache: list, hidden: mx.array, tokens) -> None:
@@ -721,6 +890,13 @@ def find_drafter(engine, mtp_path: str | None = None):
     # ``mtp_path`` is normally discovered beside the model, but the server's
     # --mtp option may point at a sidecar stored elsewhere.
     mtp_path = mtp_path or find_mtp(engine.model_path)
+    if engine.final_mixer is not None:
+        # Hyper-connection trunk (qwen4): the head lives in the main shards.
+        if mtp_path is not None:
+            raise ValueError(f"{mtp_path}: an MTP sidecar for a hyper-connection "
+                             "trunk is not supported; expected embedded mtp.*")
+        shards = _embedded_mtp_shards(engine.model_path)
+        return Drafter(engine, build_qwen4_head(engine, shards)) if shards else None
     if mtp_path is not None:
         return Drafter(engine, build_qwen_head(engine, mtp_path))
 
