@@ -46,6 +46,7 @@ from mlx_lm.models.cache import (
 from multiplex.lib.dspark import small_m_qmm
 
 from . import gdn_fused
+from . import qwen4_fused
 
 
 def make_batch_cache(model, left_padding: list[int]) -> list:
@@ -449,6 +450,12 @@ class Engine:
         self._gdn_layers: list = []
         self._ple_inputs: dict = {}
         self._ple_layers: list = []
+        # qwen4: merged projections + compiled HC/MoE graphs (qwen4_fused).
+        # Before the capture proxies wrap the mixers and before small-M
+        # calibration sees the modules.
+        done = qwen4_fused.prepare(getattr(self.text_model, "layers", []))
+        if done:
+            print(f"[engine] qwen4: {done}", file=sys.stderr, flush=True)
         self._setup_gdn_capture()
         # Small-M quantized matmul for verify widths 5..16 (multiplex/lib/dspark):
         # calibrated per shape at load (numerics + speed race on this chip), then

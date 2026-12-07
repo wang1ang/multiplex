@@ -456,6 +456,8 @@ def build_qwen4_head(engine, shards: list[str]):
     head.load_weights(list(weights.items()), strict=True)
     head.embed = engine.text_model.embed_tokens
     head.eval()
+    from multiplex.kernel import qwen4_fused
+    qwen4_fused.prepare(head.layers)
     return head
 
 
