@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Qwen4-35B-A3B on local multiplex, used like `edge0`:
-#   qwen4 [pi flags]   start the server if needed, then open pi on it
-#   qwen4 off          stop the server (frees ~35 GB)
+#   qwen4m [pi flags]   start the server if needed, then open pi on it
+#   qwen4m off          stop the server (frees ~35 GB)
 # The server outlives pi, so reopening pi skips the model load.
 #   env: QWEN4_PORT (8001; 8000 is Docker's), QWEN4_CTX (131072)
 set -euo pipefail
@@ -20,9 +20,9 @@ case "${1:-}" in
     else echo "[no qwen4 server on :$PORT]"; fi
     exit 0 ;;
   ''|-*) ;;
-  *) echo "qwen4: unknown command '$1'
-usage: qwen4 [pi flags]   start server + open pi
-       qwen4 off          stop server" >&2; exit 2 ;;
+  *) echo "qwen4m: unknown command '$1'
+usage: qwen4m [pi flags]   start server + open pi
+       qwen4m off          stop server" >&2; exit 2 ;;
 esac
 
 # Keep pi's extension in step with the repo copy (context window, t/s footer).
