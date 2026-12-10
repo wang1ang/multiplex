@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Qwen4-35B-A3B on local multiplex, used like `edge0`:
 #   qwen4m [pi flags]   start the server if needed, then open pi on it
-#   qwen4m off          stop the server (frees ~39 GB)
+#   qwen4m off          stop the server (frees ~22 GB)
 # The server outlives pi, so reopening pi skips the model load.
 #   env: QWEN4_PORT (8001; 8000 is Docker's), QWEN4_CTX (131072)
 set -euo pipefail
@@ -9,8 +9,10 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PORT="${QWEN4_PORT:-8001}"
 CTX="${QWEN4_CTX:-131072}"
-# 4bit body + 8bit n-gram table, no MTP head, so decoding is plain AR.
+# 4bit body + 8bit n-gram table (served from SSD), drafted by DFlash2.
+# DFlash turns multiplex's prefix cache off: every turn prefills in full.
 MODEL="Qwen4-35B-A3B-4bit-ple8"
+DRAFT="$HOME/models/drafters/Qwen4-35B-A3B-Dflash2"
 LOG="$HOME/.cache/multiplex/qwen4-server.log"
 URL="http://127.0.0.1:$PORT/v1/models"
 MATCH="multiplex.server .*--port $PORT( |$)"
@@ -43,7 +45,7 @@ else
     mkdir -p "$(dirname "$LOG")"
     echo "[starting $MODEL on :$PORT, log: $LOG]"
     (cd "$HERE" && nohup .venv/bin/python -m multiplex.server \
-        --model "$MODEL" --port "$PORT" --context-length "$CTX" \
+        --model "$MODEL" --dflash "$DRAFT" --port "$PORT" --context-length "$CTX" \
         >"$LOG" 2>&1 </dev/null &)
   fi
   for _ in $(seq 180); do
