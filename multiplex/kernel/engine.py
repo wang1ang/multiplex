@@ -46,6 +46,7 @@ from mlx_lm.models.cache import (
 from multiplex.lib.dspark import small_m_qmm
 
 from . import gdn_fused
+from . import ngram_disk
 from . import qwen4_fused
 
 
@@ -406,7 +407,7 @@ class _PreMixerTap(nn.Module):
 class Engine:
     """Loads a model. Runs correct batched forwards. Nothing else."""
 
-    def __init__(self, model_path: str):
+    def __init__(self, model_path: str, *, ngram_offload: bool = True):
         # A local-path argument that doesn't exist would otherwise be treated as
         # an HF repo id and fail with an opaque huggingface validation error —
         # catch it here with a clear message. Only absolute (/…) or home/relative
@@ -422,8 +423,14 @@ class Engine:
         load_path = _resolve_load_path(model_path)
         _maybe_register_model_type_alias(load_path)
         _install_checkpoint_fixups()
-        self.model, self.tokenizer = load(load_path, **_tokenizer_kwargs(load_path))
+        # Lazy, so the qwen4 n-gram tables can move to SSD before anything
+        # reads them (ngram_disk.py); every other parameter is evaluated here.
+        self.model, self.tokenizer = load(load_path, lazy=True,
+                                          **_tokenizer_kwargs(load_path))
         self.text_model, self.text_args = text_stack(self.model)
+        if ngram_offload:
+            ngram_disk.offload(self.text_model.layers, load_path)
+        mx.eval(self.model.parameters())
         # Hyper-connection trunks (qwen4): "hidden" is the pre-mixer stream
         # stack; logits() mixes it down before the output projection.
         self.final_mixer = None

@@ -603,7 +603,7 @@ def _checked_context_length(model_path, requested):
 def serve(model_path: str, mtp_path: str | None, host="127.0.0.1", port=8000,
           debug=False, prefix_cache_dir="auto", prefix_cache="8GiB", depth=3,
           dynamic_depth=True, dflash=None, wired_limit="auto", cache_limit="4GiB",
-          context_length=None):
+          context_length=None, ngram_offload=True):
     context_length = _checked_context_length(model_path, context_length)
     configure_memory(wired_limit, cache_limit)
     # mtp_path None -> auto-detect <model>/mtp.safetensors; a given path that is
@@ -626,7 +626,8 @@ def serve(model_path: str, mtp_path: str | None, host="127.0.0.1", port=8000,
     backend = Hub(model_path, mtp_path, k=depth, debug=debug,
                   dynamic_depth=dynamic_depth,
                   prefix_cache_dir=prefix_cache_dir,
-                  prefix_cache=prefix_cache, dflash_path=dflash)
+                  prefix_cache=prefix_cache, dflash_path=dflash,
+                  ngram_offload=ngram_offload)
     httpd = ThreadingHTTPServer((host, port), make_handler(backend, context_length))
     print(f"[serving {backend.model_id} on http://{host}:{port}  "
           f"(/v1/chat/completions, /v1/responses, /v1/models)]")
@@ -659,6 +660,10 @@ def parse_args(argv=None):
                          "as pi size compaction by it); must not exceed the "
                          "model's max_position_embeddings (default: 131072, or "
                          "the model's maximum if smaller)")
+    ap.add_argument("--ngram-offload", action=argparse.BooleanOptionalAction,
+                    default=True,
+                    help="serve qwen4 n-gram (Engram) tables from SSD via mmap "
+                         "instead of loading them into memory (default: on)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--debug", action=argparse.BooleanOptionalAction, default=True,
@@ -699,7 +704,7 @@ def main():
           prefix_cache=args.prefix_cache, depth=max(args.depth, 0),
           dynamic_depth=args.dynamic_depth, dflash=args.dflash,
           wired_limit=args.wired_limit, cache_limit=args.cache_limit,
-          context_length=args.context_length)
+          context_length=args.context_length, ngram_offload=args.ngram_offload)
 
 
 if __name__ == "__main__":

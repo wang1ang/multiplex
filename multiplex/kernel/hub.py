@@ -136,14 +136,15 @@ class Hub:
     def __init__(self, model_path, mtp_path, *, k=3,
                  chunk=DEFAULT_PREFILL_CHUNK, debug=False,
                  prefix_cache_dir="auto", prefix_cache="8GiB",
-                 dynamic_depth=True, dflash_path=None):
+                 dynamic_depth=True, dflash_path=None, ngram_offload=True):
         self.model_id = model_path.rstrip("/").split("/")[-1]
         self._cfg = dict(model_path=model_path, mtp_path=mtp_path,
                          k=k, chunk=chunk, debug=debug,
                          prefix_cache_dir=prefix_cache_dir,
                          prefix_cache=prefix_cache,
                          dynamic_depth=dynamic_depth,
-                         dflash_path=dflash_path)
+                         dflash_path=dflash_path,
+                         ngram_offload=ngram_offload)
         self._default_enable_thinking = self._load_default_enable_thinking(model_path)
         self._request_log_dir = Path("logs") / "requests"
         # The model must be loaded AND used on the same thread (MLX's GPU stream
@@ -312,7 +313,7 @@ class Hub:
     # --- engine thread (only thread that touches MLX) -----------------------
     def _run(self):
         c = self._cfg
-        self.eng = Engine(c["model_path"])
+        self.eng = Engine(c["model_path"], ngram_offload=c["ngram_offload"])
         self.tokenizer = self.eng.tokenizer
         self._requests = RequestManager(self._decode)
         # Build the architecture-specific head before wrapping it in the

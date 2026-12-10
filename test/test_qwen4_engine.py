@@ -67,7 +67,8 @@ def eng(tmp_path_factory, monkeypatch_module):
     mx.eval(model.parameters())
     monkeypatch_module.setattr(E, "load", lambda path, **kw: (model, None))
     monkeypatch_module.setenv("MULTIPLEX_SMALL_M", "0")
-    return E.Engine(str(tmp_path_factory.mktemp("qwen4")))
+    # In-memory model: no checkpoint files for the n-gram tables to map.
+    return E.Engine(str(tmp_path_factory.mktemp("qwen4")), ngram_offload=False)
 
 
 @pytest.fixture(scope="module")
