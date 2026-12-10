@@ -292,17 +292,20 @@ def test_draft_cache_merge_extract_clone(eng, drafter):
     assert drafter.draft(h[:1], tok[:1], 3, restored).tolist() == solo[0].tolist()
 
 
-def test_fold_ngram_weight_scale():
-    """oMLX's shared n-gram weight_scale folds exactly into affine scales/biases."""
+def test_fix_qwen4_weights():
+    """The vision tower is dropped, and oMLX's shared n-gram weight_scale folds
+    exactly into affine scales/biases."""
     p = "language_model.model.layers.1.ple.ple_embedding.ngram_embedding."
     w = mx.random.normal((8, 64))
     q, s, b = mx.quantize(w, group_size=32, bits=4)
     weights = {p + "shards.0.weight": q, p + "shards.0.scales": s,
-               p + "shards.0.biases": b, p + "weight_scale": mx.array([0.5])}
-    out = E._fold_ngram_weight_scale(dict(weights))
+               p + "shards.0.biases": b, p + "weight_scale": mx.array([0.5]),
+               "model.vision_tower.blocks.0.attn.qkv.weight": mx.zeros((4, 4))}
+    out = E._fix_qwen4_weights(dict(weights))
     assert p + "weight_scale" not in out
+    assert not any(k.startswith("model.vision_tower.") for k in out)
     got = mx.dequantize(out[p + "shards.0.weight"], out[p + "shards.0.scales"],
                         out[p + "shards.0.biases"], group_size=32, bits=4)
     assert close(got, 0.5 * mx.dequantize(q, s, b, group_size=32, bits=4))
     with pytest.raises(ValueError):
-        E._fold_ngram_weight_scale({p + "weight_scale": mx.array([1.0])})
+        E._fix_qwen4_weights({p + "weight_scale": mx.array([1.0])})

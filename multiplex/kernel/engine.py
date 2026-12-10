@@ -175,12 +175,19 @@ def _tokenizer_kwargs(load_path: str) -> dict:
     return {}
 
 
-def _fold_ngram_weight_scale(weights: dict[str, mx.array]) -> dict[str, mx.array]:
-    """oMLX qwen4 checkpoints carry one ``ngram_embedding.weight_scale`` per
-    sharded n-gram table: a scalar the runtime multiplies into each looked-up
-    row (oMLX ``mlx_vlm_qwen4_exp_compat/virtual_ple.py``). mlx-lm has no such
-    parameter, so fold it into the table: affine dequant is ``s*q + b``, so
-    scaling scales and biases (or a float weight) by c is exact."""
+def _fix_qwen4_weights(weights: dict[str, mx.array]) -> dict[str, mx.array]:
+    """Normalize qwen4 checkpoints that mlx-lm's sanitize does not cover.
+
+    * mlx-community conversions keep the vision tower under
+      ``model.vision_tower.``; mlx-lm only drops ``model.visual.``,
+      ``visual.`` and ``vision_tower.``, so a strict load fails on them.
+    * oMLX checkpoints carry one ``ngram_embedding.weight_scale`` per sharded
+      n-gram table: a scalar the runtime multiplies into each looked-up row
+      (oMLX ``mlx_vlm_qwen4_exp_compat/virtual_ple.py``). mlx-lm has no such
+      parameter, so fold it into the table: affine dequant is ``s*q + b``, so
+      scaling scales and biases (or a float weight) by c is exact."""
+    weights = {k: v for k, v in weights.items()
+               if not k.startswith("model.vision_tower.")}
     for key in [k for k in weights if k.endswith("ngram_embedding.weight_scale")]:
         c = weights.pop(key)
         if c.size != 1:
@@ -210,7 +217,7 @@ def _install_checkpoint_fixups() -> None:
     stock = cls.sanitize
 
     def sanitize(self, weights):
-        return stock(self, _fold_ngram_weight_scale(weights))
+        return stock(self, _fix_qwen4_weights(weights))
 
     sanitize._multiplex_fixup = True
     cls.sanitize = sanitize
