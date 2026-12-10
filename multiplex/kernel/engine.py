@@ -451,6 +451,7 @@ class Engine:
         # tapped layers' outputs concatenated on the feature axis: ``[B,L,ΣH]``.
         self._hidden_tap_ids = None
         self._hidden_tap_store = None
+        self._hidden_tap_mixers = None
         self.last_hidden_taps = None
         # GDN (SSM) input capture, for cheap speculative rollback. The SSM
         # recurrent state can't be trimmed like positional KV, so after a
@@ -494,11 +495,20 @@ class Engine:
             return
         layers = self.text_model.layers
         ids = [int(i) for i in layer_ids]
+        # Hyper-connection trunks (qwen4) emit hc streams per layer; the draft
+        # reads layer ``lid`` as layer lid+1's attention-input mix of them
+        # (Qwen4-35B-A3B-Dflash2: 3.7/7 drafts accepted; stream mean 1.9).
+        mixers = None
+        if self.final_mixer is not None:
+            if max(ids) + 1 >= len(layers):
+                raise ValueError(f"hyper-connection tap needs a next layer: {ids}")
+            mixers = [layers[lid + 1].attn_hyper_connection for lid in ids]
         store: list = [None] * len(ids)
         for slot, lid in enumerate(ids):
             layers[lid] = _TapLayer(layers[lid], slot, store)
         self._hidden_tap_ids = ids
         self._hidden_tap_store = store
+        self._hidden_tap_mixers = mixers
 
     def _collect_taps(self):
         """Concatenate the current forward's tapped hidden states, or None if
@@ -506,7 +516,10 @@ class Engine:
         store = self._hidden_tap_store
         if store is None or any(p is None for p in store):
             return None
-        return mx.concatenate(list(store), axis=-1)
+        parts = list(store)
+        if self._hidden_tap_mixers is not None:
+            parts = [mix(p)[0] for mix, p in zip(self._hidden_tap_mixers, parts)]
+        return mx.concatenate(parts, axis=-1)
 
     def logits(self, hidden: mx.array) -> mx.array:
         """Trunk head over hidden -> logits ``[..., vocab]``. Mirrors mlx-lm's

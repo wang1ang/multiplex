@@ -644,7 +644,8 @@ def parse_args(argv=None):
     ap.add_argument("--mtp", default=None)
     ap.add_argument("--dflash", default=None,
                     help="DFlash draft-model dir (block-diffusion speculative "
-                         "decoding); pairs with a Qwen3.6-27B target. "
+                         "decoding), e.g. a DFlash2 draft for Qwen3.6-27B or "
+                         "Qwen4-35B-A3B. "
                          "Overrides --mtp.")
     ap.add_argument("-d", "--depth", type=int, default=3,
                     help="initial dynamic MTP depth (default: 3); fixed with "
