@@ -21,3 +21,5 @@ smoke_engine.py
 dist/
 build/
 *.egg-info/
+
+.build/
